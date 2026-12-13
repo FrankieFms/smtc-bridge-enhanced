@@ -37,6 +37,8 @@ public sealed class SessionBridge : IDisposable
     const long MediaSettleMs = 150;
     /// <summary>Many players attach the cover a moment after the title, so a changed track is read again after this.</summary>
     static readonly TimeSpan CoverRecheck = TimeSpan.FromSeconds(2);
+    /// <summary>A media read that failed, or a cover that couldn't be fetched, is tried again after this.</summary>
+    static readonly TimeSpan MediaRetry = TimeSpan.FromSeconds(2);
     const int ThumbCacheSize = 8;
 
     // Covers go out as base64 data URLs; the default encoder would escape every "+" as a six-character sequence.
@@ -287,12 +289,7 @@ public sealed class SessionBridge : IDisposable
                         e.RecheckAt = null;
                         e.MarkMediaDirty(settled: true);
                     }
-                    if (full || (e.MediaDirty && Environment.TickCount64 - e.MediaDirtyAt >= MediaSettleMs))
-                    {
-                        e.MediaDirty = false;
-                        await ReadMediaAsync(e);
-                        changed = true;
-                    }
+                    // Playback state first: it is cheap, and a failed media read below must not hold it back.
                     var playback = ReadPlayback(e.Session);
                     var timeline = ReadTimeline(e.Session);
                     if (playback != e.Playback || timeline != e.Timeline)
@@ -301,12 +298,22 @@ public sealed class SessionBridge : IDisposable
                         e.Timeline = timeline;
                         changed = true;
                     }
+                    if (full || (e.MediaDirty && Environment.TickCount64 - e.MediaDirtyAt >= MediaSettleMs))
+                    {
+                        e.MediaDirty = false;
+                        await ReadMediaAsync(e);
+                        changed = true;
+                    }
+                    e.LastError = null;
                 }
                 catch (Exception ex)
                 {
-                    // A session that closed mid-read; SessionsChanged rebuilds the list.
+                    // A session that closed mid-read (SessionsChanged rebuilds the list), or a player that failed this
+                    // once: foobar2000 can fail the first read with RPC_E_WRONG_THREAD. Try its media again shortly
+                    // instead of waiting for the next track.
                     if (e.LastError != ex.Message) Log.Write($"Reading {e.AppId} failed: {ex.Message}");
                     e.LastError = ex.Message;
+                    e.RecheckAt ??= DateTime.UtcNow + MediaRetry;
                 }
             }
 
@@ -340,10 +347,28 @@ public sealed class SessionBridge : IDisposable
             e.TrackKey = key;
             e.RecheckAt = DateTime.UtcNow + CoverRecheck;
         }
+        // The text goes out even when the cover or genres can't be read: the cover is an object the player hands over,
+        // and fetching it may fail where the title doesn't. Without this, one failure left the whole track "Unknown".
+        var genres = TryRead(() => props.Genres?.ToArray(), e, "genres") ?? [];
+        var thumb = TryRead(() => props.Thumbnail, e, "cover");
         e.Media = new MediaSnap(
             props.Title ?? "", props.Artist ?? "", props.AlbumTitle ?? "", props.AlbumArtist ?? "",
-            props.TrackNumber, props.AlbumTrackCount, props.Genres?.ToArray() ?? [], props.Subtitle ?? "",
-            await ReadThumbAsync(props.Thumbnail, e.AppId));
+            props.TrackNumber, props.AlbumTrackCount, genres, props.Subtitle ?? "",
+            await ReadThumbAsync(thumb, e.AppId));
+    }
+
+    /// <summary>One media property, or null when reading it fails; the media are then read again shortly.</summary>
+    static T? TryRead<T>(Func<T?> read, Entry e, string what) where T : class
+    {
+        try { return read(); }
+        catch (Exception ex)
+        {
+            var message = $"Could not read the {what} of {e.AppId}: {ex.Message}";
+            if (e.LastPropertyError != message) Log.Write(message); // once, not on every retry
+            e.LastPropertyError = message;
+            e.RecheckAt ??= DateTime.UtcNow + MediaRetry;
+            return null;
+        }
     }
 
     /// <summary>
@@ -591,6 +616,7 @@ public sealed class SessionBridge : IDisposable
         public string TrackKey = "";
         public DateTime? RecheckAt;
         public string? LastError;
+        public string? LastPropertyError;
         public volatile bool MediaDirty = true;
         public long MediaDirtyAt; // Environment.TickCount64; 0 reads at once
 
