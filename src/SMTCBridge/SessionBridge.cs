@@ -1,0 +1,687 @@
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using Windows.Foundation;
+using Windows.Media.Control;
+using Windows.Storage.Streams;
+using Session = Windows.Media.Control.GlobalSystemMediaTransportControlsSession;
+using SessionManager = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager;
+
+namespace SmtcBridge;
+
+/// <summary>
+/// Every Windows media session, in the JSON shape of the original Python SMTC Bridge, so widgets built for it keep
+/// working. Field names, types and fallbacks follow SMTC Bridge 1.0.1.
+///
+/// The Python version read every session, cover included, again on each request (at most every 0.5 s). Here sessions are
+/// read on their change events (plus a light poll of playback state and timeline), and a request returns the last
+/// payload built. Tracking starts with the first request and stops after <see cref="IdleAfter"/> without one, so the app
+/// does almost nothing while no widget is open.
+///
+/// Sessions of apps in "ignoredapps" are left out, and an app in "preferredapps" that is playing becomes the current
+/// session. Without either setting the payload is exactly SMTC Bridge's.
+/// </summary>
+public sealed class SessionBridge : IDisposable
+{
+    /// <summary>
+    /// Media session objects come from other processes and hold native memory until the .NET finalizer releases them.
+    /// The app's own heap is tiny, so a collection would rarely happen by itself; one every 30 ticks keeps memory flat.
+    /// </summary>
+    const int CollectEveryTicks = 30;
+
+    static readonly TimeSpan IdleAfter = TimeSpan.FromMinutes(2);
+    static readonly TimeSpan FullReadEvery = TimeSpan.FromSeconds(15);
+    /// <summary>Media property events often arrive in pairs with stale data first; wait for the burst to settle.</summary>
+    const long MediaSettleMs = 150;
+    /// <summary>Many players attach the cover a moment after the title, so a changed track is read again after this.</summary>
+    static readonly TimeSpan CoverRecheck = TimeSpan.FromSeconds(2);
+    const int ThumbCacheSize = 8;
+
+    // Covers go out as base64 data URLs; the default encoder would escape every "+" as a six-character sequence.
+    static readonly JsonWriterOptions WriterOptions = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    readonly SemaphoreSlim _gate = new(1, 1);
+    /// <summary>Recently encoded covers, newest first: hash of the player's bytes → data URL.</summary>
+    readonly LinkedList<(string Hash, string Url)> _thumbs = new();
+    SessionManager? _manager;
+    List<Entry> _entries = new();
+    System.Threading.Timer? _tick;
+    volatile bool _active, _rebuildPending;
+    long _lastRequest; // Environment.TickCount64
+    DateTime _lastFullRead;
+    /// <summary>Windows' own pick of the current session.</summary>
+    string? _current;
+    volatile byte[]? _payload;
+    int _ticks;
+    volatile AppFilter _filter = AppFilter.None;
+    volatile bool _filterChanged;
+    volatile NowPlaying? _nowPlaying;
+
+    /// <summary>What the current session is playing, or null when nothing is or no widget is asking.</summary>
+    public NowPlaying? Current => _nowPlaying;
+
+    /// <summary>True while sessions are being tracked, which is while widgets (or the tray icon) keep asking.</summary>
+    public bool IsTracking => _active;
+
+    /// <summary>Raised, on a background thread, when <see cref="Current"/> or <see cref="IsTracking"/> changes.</summary>
+    public event Action? CurrentChanged;
+
+    /// <summary>Applies "ignoredapps" and "preferredapps". Takes effect with the next payload, built at once.</summary>
+    public void SetFilter(IReadOnlyList<string> ignored, IReadOnlyList<string> preferred)
+    {
+        var filter = new AppFilter(ignored, preferred);
+        if (filter.SameAs(_filter)) return;
+        _filter = filter;
+        _filterChanged = true;
+        if (_active) _ = RefreshSafeAsync(0, skipIfBusy: false);
+    }
+
+    /// <summary>Counts as a request without asking for the payload: starts tracking, or keeps it going.</summary>
+    public void KeepAlive()
+    {
+        Interlocked.Exchange(ref _lastRequest, Environment.TickCount64);
+        if (!_active) _ = ActivateSafeAsync();
+    }
+
+    async Task ActivateSafeAsync()
+    {
+        try { await ActivateAsync(); }
+        catch (Exception ex) { Log.Write($"Starting to track media sessions failed: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// The current payload. The first call after a quiet spell starts tracking and waits for the first full read.
+    /// </summary>
+    public async Task<byte[]> GetPayloadAsync()
+    {
+        Interlocked.Exchange(ref _lastRequest, Environment.TickCount64);
+        if (!_active) await ActivateAsync();
+        if (_payload is null) await RefreshAsync(skipIfBusy: false);
+        return _payload ?? ErrorPayload("media sessions not ready");
+    }
+
+    /// <summary>The app ids of the current sessions, each once, for the /sessions page, and whether "ignoredapps" hides each.</summary>
+    public async Task<IReadOnlyList<(string AppId, bool Ignored)>> ListAppsAsync()
+    {
+        await ToPool();
+        await _gate.WaitAsync();
+        try
+        {
+            _manager ??= await SessionManager.RequestAsync();
+            await ToPool();
+            if (_manager is null) return [];
+            var filter = _filter;
+            return _manager.GetSessions().Select(s => s.SourceAppUserModelId ?? "").Distinct()
+                .Select(id => (id, filter.IsIgnored(id))).ToList();
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// Back onto a pool thread. A Windows media call can finish on a thread of the player's media plumbing (often an STA),
+    /// and the code after its await runs there; the next session call from that thread fails with RPC_E_WRONG_THREAD
+    /// ("marshalled for a different thread"), so every read hops back first. Already on a pool thread: carries on.
+    /// Methods that take the lock also hop first: started from the tray (UI thread), their wait for the lock would resume
+    /// on the UI thread, and on Quit <see cref="Dispose"/> blocks that thread waiting for the same lock.
+    /// </summary>
+    static PoolHop ToPool() => default;
+
+    readonly struct PoolHop : INotifyCompletion
+    {
+        public PoolHop GetAwaiter() => this;
+        public bool IsCompleted => Thread.CurrentThread.IsThreadPoolThread;
+        public void OnCompleted(Action continuation) => ThreadPool.UnsafeQueueUserWorkItem(_ => continuation(), null);
+        public void GetResult() { }
+    }
+
+    async Task ActivateAsync()
+    {
+        await ToPool();
+        await _gate.WaitAsync();
+        try
+        {
+            if (_active) return;
+            _manager ??= await SessionManager.RequestAsync();
+            await ToPool();
+            if (_manager is null)
+            {
+                _payload = ErrorPayload("media session manager unavailable");
+                return;
+            }
+            _manager.SessionsChanged += OnSessionsChanged;
+            _manager.CurrentSessionChanged += OnCurrentChanged;
+            _rebuildPending = true;
+            _lastFullRead = DateTime.UtcNow;
+            _payload = null;
+            _active = true;
+            _tick = new System.Threading.Timer(_ => Tick(), null, 1000, 1000);
+            Log.Write("A widget asked for data, tracking all media sessions");
+            RaiseCurrentChanged();
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"Media session access failed: {ex.Message}");
+            _payload = ErrorPayload(ex.Message);
+            return;
+        }
+        finally { _gate.Release(); }
+        await RefreshAsync(skipIfBusy: false);
+    }
+
+    void Tick()
+    {
+        if (Environment.TickCount64 - Interlocked.Read(ref _lastRequest) > IdleAfter.TotalMilliseconds)
+        {
+            _ = DeactivateAsync();
+            return;
+        }
+        if (++_ticks % CollectEveryTicks == 0) Collect();
+        _ = RefreshSafeAsync(0, skipIfBusy: true);
+    }
+
+    static void Collect()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+    }
+
+    async Task DeactivateAsync()
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            if (!_active || Environment.TickCount64 - Interlocked.Read(ref _lastRequest) <= IdleAfter.TotalMilliseconds) return;
+            StopTracking();
+            Log.Write("No requests for a while, stopped tracking media sessions");
+            Collect();
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Call with the gate held.</summary>
+    void StopTracking()
+    {
+        _active = false;
+        _tick?.Dispose();
+        _tick = null;
+        if (_manager is not null)
+        {
+            _manager.SessionsChanged -= OnSessionsChanged;
+            _manager.CurrentSessionChanged -= OnCurrentChanged;
+        }
+        foreach (var e in _entries) e.Unsubscribe();
+        _entries = new();
+        _thumbs.Clear();
+        _current = null;
+        _payload = null;
+        _nowPlaying = null;
+        RaiseCurrentChanged();
+    }
+
+    void OnSessionsChanged(SessionManager m, SessionsChangedEventArgs e)
+    {
+        _rebuildPending = true;
+        _ = RefreshSafeAsync(50, skipIfBusy: false);
+    }
+
+    void OnCurrentChanged(SessionManager m, CurrentSessionChangedEventArgs e) => _ = RefreshSafeAsync(30, skipIfBusy: false);
+
+    async Task RefreshSafeAsync(int delayMs, bool skipIfBusy)
+    {
+        try
+        {
+            if (delayMs > 0) await Task.Delay(delayMs);
+            await RefreshAsync(skipIfBusy);
+        }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex) { Log.Write($"Refresh failed: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// Reads what changed and rebuilds the payload when anything did. Playback state and timeline are cheap and read
+    /// every time; media properties and the cover only when their event fired, after a track change, or every 15 seconds.
+    /// </summary>
+    async Task RefreshAsync(bool skipIfBusy)
+    {
+        await ToPool();
+        if (skipIfBusy) { if (!await _gate.WaitAsync(0)) return; }
+        else await _gate.WaitAsync();
+        try
+        {
+            if (!_active || _manager is null) return;
+            var changed = false;
+            if (_filterChanged)
+            {
+                _filterChanged = false;
+                changed = true;
+            }
+
+            if (_rebuildPending)
+            {
+                // Sessions come and go rarely, so every entry is made again; the cover cache spares re-encoding art.
+                var sessions = _manager.GetSessions();
+                foreach (var e in _entries) e.Unsubscribe();
+                _entries = sessions
+                    .Select(s => new Entry(s,
+                        mediaChanged: () => _ = RefreshSafeAsync((int)MediaSettleMs + 10, skipIfBusy: false),
+                        stateChanged: () => _ = RefreshSafeAsync(30, skipIfBusy: false)))
+                    .ToList();
+                _rebuildPending = false;
+                changed = true;
+            }
+
+            var now = DateTime.UtcNow;
+            var full = now - _lastFullRead > FullReadEvery;
+            if (full) _lastFullRead = now;
+
+            foreach (var e in _entries)
+            {
+                try
+                {
+                    await ToPool();
+                    if (e.RecheckAt is { } due && now >= due)
+                    {
+                        e.RecheckAt = null;
+                        e.MarkMediaDirty(settled: true);
+                    }
+                    if (full || (e.MediaDirty && Environment.TickCount64 - e.MediaDirtyAt >= MediaSettleMs))
+                    {
+                        e.MediaDirty = false;
+                        await ReadMediaAsync(e);
+                        changed = true;
+                    }
+                    var playback = ReadPlayback(e.Session);
+                    var timeline = ReadTimeline(e.Session);
+                    if (playback != e.Playback || timeline != e.Timeline)
+                    {
+                        e.Playback = playback;
+                        e.Timeline = timeline;
+                        changed = true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // A session that closed mid-read; SessionsChanged rebuilds the list.
+                    if (e.LastError != ex.Message) Log.Write($"Reading {e.AppId} failed: {ex.Message}");
+                    e.LastError = ex.Message;
+                }
+            }
+
+            string? current = null;
+            try { current = _manager.GetCurrentSession()?.SourceAppUserModelId; } catch { }
+            if (current != _current) { _current = current; changed = true; }
+
+            if (changed || _payload is null) _payload = Build();
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"Listing media sessions failed: {ex.Message}");
+            _payload = ErrorPayload(ex.Message);
+        }
+        finally { _gate.Release(); }
+    }
+
+    async Task ReadMediaAsync(Entry e)
+    {
+        var props = await e.Session.TryGetMediaPropertiesAsync();
+        await ToPool();
+        if (props is null)
+        {
+            e.Media = MediaSnap.Missing;
+            e.TrackKey = "";
+            return;
+        }
+        var key = $"{props.Title}\u0001{props.Artist}\u0001{props.AlbumTitle}";
+        if (key != e.TrackKey)
+        {
+            e.TrackKey = key;
+            e.RecheckAt = DateTime.UtcNow + CoverRecheck;
+        }
+        e.Media = new MediaSnap(
+            props.Title ?? "", props.Artist ?? "", props.AlbumTitle ?? "", props.AlbumArtist ?? "",
+            props.TrackNumber, props.AlbumTrackCount, props.Genres?.ToArray() ?? [], props.Subtitle ?? "",
+            await ReadThumbAsync(props.Thumbnail, e.AppId));
+    }
+
+    /// <summary>
+    /// The cover as a data URL. Large artwork is scaled down first (SMTC Bridge sends it at full size on every request),
+    /// and recently seen covers are not encoded again.
+    /// </summary>
+    async Task<string?> ReadThumbAsync(IRandomAccessStreamReference? thumb, string appId)
+    {
+        if (thumb is null) return null;
+        try
+        {
+            byte[] bytes;
+            string type;
+            using (var stream = await thumb.OpenReadAsync())
+            {
+                await ToPool();
+                if (stream.Size is 0 or > 20_000_000) return null;
+                type = stream.ContentType;
+                using var net = stream.AsStreamForRead();
+                using var ms = new MemoryStream();
+                await net.CopyToAsync(ms);
+                bytes = ms.ToArray();
+            }
+
+            var hash = Convert.ToHexString(SHA1.HashData(bytes));
+            for (var node = _thumbs.First; node is not null; node = node.Next)
+            {
+                if (node.Value.Hash != hash) continue;
+                _thumbs.Remove(node);
+                _thumbs.AddFirst(node);
+                return node.Value.Url;
+            }
+
+            var url = Thumbnail.ToDataUrl(bytes, type);
+            _thumbs.AddFirst((hash, url));
+            while (_thumbs.Count > ThumbCacheSize) _thumbs.RemoveLast();
+            return url;
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"Cover read failed for {appId}: {ex.Message}");
+            return null;
+        }
+    }
+
+    static PlaybackSnap ReadPlayback(Session s)
+    {
+        var pb = s.GetPlaybackInfo();
+        if (pb is null) return PlaybackSnap.Missing;
+        return new PlaybackSnap((int?)pb.AutoRepeatMode ?? 0, pb.IsShuffleActive, pb.PlaybackRate,
+            (int)pb.PlaybackStatus, (int?)pb.PlaybackType ?? 0);
+    }
+
+    static TimelineSnap ReadTimeline(Session s)
+    {
+        var t = s.GetTimelineProperties();
+        if (t is null) return TimelineSnap.Missing;
+        return new TimelineSnap(Ms(t.EndTime), PythonTime(t.LastUpdatedTime), Ms(t.MaxSeekTime), Ms(t.MinSeekTime),
+            Ms(t.Position), Ms(t.StartTime));
+    }
+
+    /// <summary>Whole milliseconds, cut toward zero like SMTC Bridge's int(total_seconds() * 1000).</summary>
+    static long Ms(TimeSpan t) => (long)(t.TotalSeconds * 1000);
+
+    /// <summary>
+    /// SMTC Bridge sends this time as Python's str(datetime): "2026-12-11 10:23:45.123456+00:00", with the fraction left
+    /// out when it is zero. Widgets may parse it, so the format is copied exactly.
+    /// </summary>
+    static string PythonTime(DateTimeOffset t)
+    {
+        var utc = t.ToUniversalTime();
+        var micro = utc.Ticks % TimeSpan.TicksPerSecond / 10;
+        return utc.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+               + (micro != 0 ? "." + micro.ToString("D6", CultureInfo.InvariantCulture) : "") + "+00:00";
+    }
+
+    /// <summary>Call with the gate held. Also updates <see cref="Current"/>.</summary>
+    byte[] Build()
+    {
+        var filter = _filter;
+        var visible = filter.Ignored.Count == 0 ? _entries : _entries.Where(e => !filter.IsIgnored(e.AppId)).ToList();
+        var current = PickCurrent(visible, filter);
+        UpdateNowPlaying(visible, current);
+
+        using var ms = new MemoryStream();
+        using (var w = new Utf8JsonWriter(ms, WriterOptions))
+        {
+            w.WriteStartObject();
+            w.WriteString("app_version", AppInfo.Version);
+            w.WriteString("os", AppInfo.Os);
+            WriteNullable(w, "current_session_id", current);
+            w.WriteStartArray("sessions");
+            foreach (var e in visible)
+            {
+                w.WriteStartObject();
+                w.WriteString("source_app_id", e.AppId);
+
+                var p = e.Playback;
+                w.WriteStartObject("playback_info");
+                w.WriteNumber("AutoRepeatMode", p.AutoRepeatMode);
+                if (p.IsShuffleActive is { } shuffle) w.WriteBoolean("IsShuffleActive", shuffle); else w.WriteNull("IsShuffleActive");
+                if (p.PlaybackRate is { } rate) w.WriteNumber("PlaybackRate", rate); else w.WriteNull("PlaybackRate");
+                w.WriteNumber("PlaybackStatus", p.PlaybackStatus);
+                w.WriteNumber("PlaybackType", p.PlaybackType);
+                w.WriteEndObject();
+
+                var t = e.Timeline;
+                w.WriteStartObject("timeline_properties");
+                w.WriteNumber("EndTime", t.EndTime);
+                WriteNullable(w, "LastUpdatedTime", t.LastUpdatedTime);
+                w.WriteNumber("MaxSeekTime", t.MaxSeekTime);
+                w.WriteNumber("MinSeekTime", t.MinSeekTime);
+                w.WriteNumber("Position", t.Position);
+                w.WriteNumber("StartTime", t.StartTime);
+                w.WriteEndObject();
+
+                var m = e.Media;
+                w.WriteStartObject("media_properties");
+                w.WriteString("Title", m.Title);
+                w.WriteString("Artist", m.Artist);
+                w.WriteString("AlbumTitle", m.AlbumTitle);
+                w.WriteString("AlbumArtist", m.AlbumArtist);
+                w.WriteNumber("TrackNumber", m.TrackNumber);
+                w.WriteNumber("AlbumTrackCount", m.AlbumTrackCount);
+                w.WriteStartArray("Genres");
+                foreach (var g in m.Genres) w.WriteStringValue(g);
+                w.WriteEndArray();
+                w.WriteString("Subtitle", m.Subtitle);
+                WriteNullable(w, "Thumbnail", m.Thumbnail);
+                w.WriteEndObject();
+
+                w.WriteEndObject();
+            }
+            w.WriteEndArray();
+            w.WriteEndObject();
+        }
+        var payload = ms.ToArray();
+        if (Log.Verbose) DebugSnapshot(payload, visible, current);
+        return payload;
+    }
+
+    string? _lastDebugSummary;
+
+    /// <summary>
+    /// Debug builds: logs what each session holds whenever that changes (the timeline aside, which changes constantly),
+    /// and keeps the latest payload in logs\last-payload.json, with covers shortened to their type and length.
+    /// </summary>
+    void DebugSnapshot(byte[] payload, List<Entry> visible, string? current)
+    {
+        static string Cover(string? url) => url is null ? "none" : $"{url[..Math.Max(0, url.IndexOf(';'))]} {url.Length} chars";
+        var summary = $"current_session_id={current ?? "null"} (Windows picked {_current ?? "null"}), {_entries.Count} session(s)" +
+                      string.Concat(_entries.Select(e =>
+                          $"\n    {e.AppId}{(visible.Contains(e) ? "" : " [ignored]")}: status={e.Playback.PlaybackStatus} " +
+                          $"type={e.Playback.PlaybackType} title=\"{e.Media.Title}\" artist=\"{e.Media.Artist}\" " +
+                          $"album=\"{e.Media.AlbumTitle}\" cover={Cover(e.Media.Thumbnail)} end={e.Timeline.EndTime} ms" +
+                          (e.LastError is null ? "" : $" lastError=\"{e.LastError}\"")));
+        if (summary == _lastDebugSummary) return;
+        _lastDebugSummary = summary;
+        Log.Debug("Sessions: " + summary);
+        try
+        {
+            var root = System.Text.Json.Nodes.JsonNode.Parse(payload);
+            foreach (var session in root?["sessions"]?.AsArray() ?? new System.Text.Json.Nodes.JsonArray())
+                if (session?["media_properties"] is System.Text.Json.Nodes.JsonObject media && media["Thumbnail"]?.GetValue<string>() is { } url)
+                    media["Thumbnail"] = $"<{Cover(url)}>";
+            Log.DebugFile("last-payload.json", root?.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }) ?? "");
+        }
+        catch (Exception ex) { Log.Debug($"Could not write last-payload.json: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// The session widgets should show. Without filters, Windows' own pick, as in SMTC Bridge. With them: a preferred app
+    /// that is playing, in the order listed; else Windows' pick; and when Windows picked an ignored app, another session,
+    /// playing ones first.
+    /// </summary>
+    string? PickCurrent(List<Entry> visible, AppFilter filter)
+    {
+        const int Playing = 4; // GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing
+        if (filter.IsEmpty) return _current;
+        foreach (var wanted in filter.Preferred)
+            if (visible.FirstOrDefault(e => e.Playback.PlaybackStatus == Playing && AppFilter.Matches(e.AppId, wanted)) is { } preferred)
+                return preferred.AppId;
+        if (_current is null || !filter.IsIgnored(_current)) return _current;
+        return (visible.FirstOrDefault(e => e.Playback.PlaybackStatus == Playing)
+                ?? visible.FirstOrDefault(e => filter.IsPreferred(e.AppId))
+                ?? visible.FirstOrDefault())?.AppId;
+    }
+
+    void UpdateNowPlaying(List<Entry> visible, string? currentId)
+    {
+        var e = currentId is null ? null : visible.FirstOrDefault(x => x.AppId == currentId);
+        var now = e is null
+            ? null
+            : new NowPlaying(e.AppId, e.Media.Title, e.Media.Artist, e.Media.AlbumTitle, e.Playback.PlaybackStatus, e.Media.Thumbnail);
+        if (now == _nowPlaying) return;
+        _nowPlaying = now;
+        RaiseCurrentChanged();
+    }
+
+    void RaiseCurrentChanged()
+    {
+        try { CurrentChanged?.Invoke(); }
+        catch (Exception ex) { Log.Write($"Updating the now-playing display failed: {ex.Message}"); }
+    }
+
+    /// <summary>SMTC Bridge's answer when reading the sessions fails.</summary>
+    static byte[] ErrorPayload(string message)
+    {
+        using var ms = new MemoryStream();
+        using (var w = new Utf8JsonWriter(ms, WriterOptions))
+        {
+            w.WriteStartObject();
+            w.WriteNull("current_session_id");
+            w.WriteStartArray("sessions");
+            w.WriteEndArray();
+            w.WriteString("error", message);
+            w.WriteEndObject();
+        }
+        return ms.ToArray();
+    }
+
+    static void WriteNullable(Utf8JsonWriter w, string name, string? value)
+    {
+        if (value is null) w.WriteNull(name); else w.WriteString(name, value);
+    }
+
+    public void Dispose()
+    {
+        // Runs on the UI thread at exit. A wait without a limit could hang the app there, still holding its mutex and
+        // port, so after 2 seconds tracking stops anyway.
+        var held = _gate.Wait(TimeSpan.FromSeconds(2));
+        if (!held) Log.Write("A media session read was still running at exit; stopping anyway");
+        try { StopTracking(); }
+        finally { if (held) _gate.Release(); }
+    }
+
+    /// <summary>One media session and what was last read from it.</summary>
+    sealed class Entry
+    {
+        public readonly Session Session;
+        public readonly string AppId;
+        public MediaSnap Media = MediaSnap.Missing;
+        public PlaybackSnap Playback = PlaybackSnap.Missing;
+        public TimelineSnap Timeline = TimelineSnap.Missing;
+        public string TrackKey = "";
+        public DateTime? RecheckAt;
+        public string? LastError;
+        public volatile bool MediaDirty = true;
+        public long MediaDirtyAt; // Environment.TickCount64; 0 reads at once
+
+        readonly TypedEventHandler<Session, MediaPropertiesChangedEventArgs> _onMedia;
+        readonly TypedEventHandler<Session, PlaybackInfoChangedEventArgs> _onPlayback;
+        readonly TypedEventHandler<Session, TimelinePropertiesChangedEventArgs> _onTimeline;
+
+        public Entry(Session session, Action mediaChanged, Action stateChanged)
+        {
+            Session = session;
+            AppId = session.SourceAppUserModelId ?? "";
+            _onMedia = (_, _) => { MarkMediaDirty(settled: false); mediaChanged(); };
+            _onPlayback = (_, _) => stateChanged();
+            _onTimeline = (_, _) => stateChanged();
+            Session.MediaPropertiesChanged += _onMedia;
+            Session.PlaybackInfoChanged += _onPlayback;
+            Session.TimelinePropertiesChanged += _onTimeline;
+        }
+
+        public void MarkMediaDirty(bool settled)
+        {
+            Interlocked.Exchange(ref MediaDirtyAt, settled ? 0 : Environment.TickCount64);
+            MediaDirty = true;
+        }
+
+        public void Unsubscribe()
+        {
+            try
+            {
+                Session.MediaPropertiesChanged -= _onMedia;
+                Session.PlaybackInfoChanged -= _onPlayback;
+                Session.TimelinePropertiesChanged -= _onTimeline;
+            }
+            catch { /* the session may already be gone */ }
+        }
+    }
+
+    /// <summary>"ignoredapps" and "preferredapps": parts of app ids, matched ignoring case.</summary>
+    sealed record AppFilter(IReadOnlyList<string> Ignored, IReadOnlyList<string> Preferred)
+    {
+        public static readonly AppFilter None = new([], []);
+
+        public bool IsEmpty => Ignored.Count == 0 && Preferred.Count == 0;
+        public bool IsIgnored(string appId) => Ignored.Any(i => Matches(appId, i));
+        public bool IsPreferred(string appId) => Preferred.Any(p => Matches(appId, p));
+        public bool SameAs(AppFilter other) => Ignored.SequenceEqual(other.Ignored) && Preferred.SequenceEqual(other.Preferred);
+        public static bool Matches(string appId, string part) => appId.Contains(part, StringComparison.OrdinalIgnoreCase);
+    }
+
+    sealed record MediaSnap(string Title, string Artist, string AlbumTitle, string AlbumArtist, int TrackNumber,
+        int AlbumTrackCount, string[] Genres, string Subtitle, string? Thumbnail)
+    {
+        /// <summary>SMTC Bridge's values when a session has no media properties.</summary>
+        public static readonly MediaSnap Missing = new("Unknown", "Unknown", "Unknown", "Unknown", 0, 0, [], "", null);
+    }
+
+    readonly record struct PlaybackSnap(int AutoRepeatMode, bool? IsShuffleActive, double? PlaybackRate, int PlaybackStatus, int PlaybackType)
+    {
+        public static readonly PlaybackSnap Missing = new(0, false, 1.0, 0, 0);
+    }
+
+    readonly record struct TimelineSnap(long EndTime, string? LastUpdatedTime, long MaxSeekTime, long MinSeekTime, long Position, long StartTime)
+    {
+        public static readonly TimelineSnap Missing = new(0, null, 0, 0, 0, 0);
+    }
+}
+
+/// <summary>What the current session is playing, for the tray tooltip and the status page.</summary>
+public sealed record NowPlaying(string AppId, string Title, string Artist, string Album, int PlaybackStatus, string? Thumbnail)
+{
+    public string Status => PlaybackStatus switch
+    {
+        0 => "Closed", 1 => "Opened", 2 => "Changing", 3 => "Stopped", 4 => "Playing", 5 => "Paused", _ => "Unknown",
+    };
+
+    public string AppName => AppNames.Short(AppId);
+}
+
+static class AppNames
+{
+    /// <summary>
+    /// A readable name for an app id: "chrome.exe" becomes "Chrome", and a Store app's
+    /// "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify" becomes "Spotify". Only for display; widgets get the id unchanged.
+    /// </summary>
+    public static string Short(string appId)
+    {
+        var name = appId;
+        var bang = name.LastIndexOf('!');
+        if (bang >= 0 && bang < name.Length - 1) name = name[(bang + 1)..];
+        if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = name[..^4];
+        if (name.Length == 0) return appId;
+        return char.ToUpperInvariant(name[0]) + name[1..];
+    }
+}

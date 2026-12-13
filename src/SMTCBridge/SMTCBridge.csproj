@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>SMTC-Bridge</AssemblyName>
+    <RootNamespace>SmtcBridge</RootNamespace>
+    <Version>1.1.0</Version>
+    <Product>SMTC Bridge Enhanced</Product>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\smtc-bridge.ico</ApplicationIcon>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- A tray app with a small heap: workstation GC keeps memory low, and it needs no background GC thread. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <!-- dotnet publish -c Release gives one self-contained exe that runs without .NET installed. -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <!-- Left uncompressed on purpose: a compressed exe unpacks every assembly into private memory at startup (tens of
+         MB more), while an uncompressed one maps them from the file. Zip it to ship it. -->
+    <EnableCompressionInSingleFile>false</EnableCompressionInSingleFile>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+
+  <!-- build-debug.bat: -p:DebugLog=true logs every request and what the media sessions hold. -->
+  <PropertyGroup Condition="'$(DebugLog)' == 'true'">
+    <DefineConstants>$(DefineConstants);DEBUGLOG</DefineConstants>
+  </PropertyGroup>
+
+  <!-- Compacting the large object heap keeps cover buffers from leaving holes. -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\smtc-bridge.ico" LogicalName="smtc-bridge.ico" />
+  </ItemGroup>
+
+</Project>

@@ -1,2 +1,9 @@
 build/
 dist/
+bin/
+obj/
+logs/
+*.user
+.vs/
+dist-framework/
+dist-debug/
