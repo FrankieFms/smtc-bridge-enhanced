@@ -1,5 +1,7 @@
 @echo off
 setlocal
+:: Build from this folder, wherever the script was started from
+cd /d "%~dp0"
 
 echo --- Checking Dependencies ---
 :: Ensure pip is installed

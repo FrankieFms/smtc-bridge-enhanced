@@ -1,8 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 from PyInstaller.utils.hooks import collect_all
 
+# The icon is shared with the C# version, one folder up
+ICON = os.path.join(SPECPATH, '..', 'smtc-bridge.ico')
+
 # Initialize lists
-datas = [('smtc-bridge.ico', '.')]
+datas = [(ICON, '.')]
 binaries = []
 hiddenimports = ['winsdk', 'winsdk._winrt']
 
@@ -50,5 +54,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['smtc-bridge.ico'],
+    icon=[ICON],
 )
