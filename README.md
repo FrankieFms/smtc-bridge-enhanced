@@ -30,6 +30,29 @@ A ready-to-use "Now Playing" widget utilizing SMTC Bridge is available to try he
 3. Run the application — a tray icon will appear.
 4. Right-click the icon to view the API.
 
+## Local music players
+
+The bridge reads the sessions that players publish to Windows. For players that publish none, or leave out the progress, it also asks some players directly (see `nativeplayers`, `beefwebport` and `vlcpassword` under [Settings](#settings)). A player read both ways still shows up once. Start playback and check [the sessions page](http://127.0.0.1:5000/sessions). Adding a name to `preferredapps` only changes which existing session the bridge picks.
+
+| Player tested | What worked | Filter name |
+| --- | --- | --- |
+| foobar2000 2.26.4 | Title, artist and artwork out of the box. For album and progress, add [Beefweb](https://github.com/hyperblast/beefweb) (the bridge finds it by itself) or [foo_mediacontrol](https://github.com/dumbie/foo_mediacontrol/releases/tag/release) | `foobar2000` |
+| AIMP 5.40.2731 | Out of the box, read directly: title, artist, album, artwork, progress | `aimp` |
+| AIMP 6.00.3102 RC 2 | Out of the box in this prerelease | `aimp` |
+| Winamp 5.9.2 | Out of the box, read directly: title, artist and progress, including seeks. Add [gen_smtcinterop 1.0](https://github.com/laszlolukacs/gen_smtcinterop/releases/tag/v1.0) for artwork | `winamp` |
+| WACUP 1.99.59.25734 x86 and x64 | Out of the box, read directly: title, artist and progress, including seeks. For artwork, clear **Only enable when WACUP is not the active program** in **Preferences → General → Windows 10 \| 11** | `wacup` |
+| iTunes 12.13.12 | Out of the box, read directly: title, artist, album, artwork, progress, including seeks. Tested with the version from Apple's website, not the Microsoft Store one | `itunes` |
+| Media Player 11.2610 (Windows 11) | Out of the box: title, artist, album, artwork, progress. After a seek, progress can take a few seconds to catch up | `zunemusic` |
+| Windows Media Player Legacy | Read directly: title, artist, album, progress. No artwork | `wmplayer` |
+| VLC 3.0.24 | Turn on VLC's web interface and set `vlcpassword` (see below), or add [Windows SMTC integration](https://github.com/spmn/vlc-win10smtc) | `vlc` |
+| MusicBee 3.6.9202 | Needs a plugin. [HenryPDT's Media Control plugin](https://github.com/HenryPDT/mb_MediaControl/releases/tag/1.0) also supplies progress | `musicbee` |
+| [MPC-HC 2.8.6](https://github.com/clsid2/mpc-hc/releases/tag/2.8.6) | Enable **Options → Player → User Interface → Control via Windows UI (SMTC)** and restart. Progress and seeking worked | `mpc-hc` |
+| [Dopamine 3.0.12](https://github.com/digimezzo/dopamine/releases/tag/v3.0.12) | Out of the box, including progress and seeking | `dopamine` |
+
+All of these reported title, artist, pause and track changes. They were tested in Windows Sandbox, except Media Player, which was tested on a normal PC. See the [plugin instructions, detailed results and Windows Sandbox test guide](docs/player-testing.md). For more players, browsers and streaming services, see [nutty's compatibility list](https://nuttylmao.notion.site/38f19969b23780359d57e0173c382266?v=38f19969b23780358036000c8cb21800).
+
+**VLC's web interface:** in VLC, open **Tools → Preferences**, choose **All** at the bottom left, then **Interface → Main interfaces**: tick **Web**. Under **Main interfaces → Lua**, set a **Lua HTTP password**. Save and restart VLC, then put the same password in `vlcpassword`. Anyone who can reach this PC on port 8080 and knows that password can then control VLC, so use a password you don't use anywhere else.
+
 ## Settings
 
 `settings.ini` sits next to the exe. The original's file works as it is; the new settings are added to it on the first start. Change it with **Edit settings** in the tray menu. Changes apply as soon as the file is saved, without restarting.
@@ -42,6 +65,12 @@ allowedorigins = https://widgets.nutty.gg
 ignoredapps =
 preferredapps =
 startupnotification = true
+nativeplayers = aimp, winamp, wacup, wmplayer, itunes
+beefwebport = 8880
+beefwebuser =
+beefwebpassword =
+vlcport = 8080
+vlcpassword =
 ```
 
 - `host`: `127.0.0.1` lets only this PC connect. `0.0.0.0` lets other PCs on the network connect too; the tray menu then offers **Copy network address**.
@@ -52,6 +81,11 @@ startupnotification = true
 - `ignoredapps`: apps never sent to widgets, separated by commas, such as `discord, chrome`. Part of the name is enough, and case doesn't matter. The `/sessions` page lists the names of the apps playing now.
 - `preferredapps`: apps that become the current session whenever they are playing, most wanted first, such as `spotify, foobar2000`. Otherwise Windows picks the current session, as in the original.
 - `startupnotification`: `false` hides the notification shown when the app starts. The tray menu has the same switch.
+- `nativeplayers`: players the bridge asks directly while a widget is open, for those that tell Windows little or nothing. Remove a name to stop it, or leave it empty for none.
+- `beefwebport`, `beefwebuser`, `beefwebpassword`: where foobar2000's Beefweb component answers, checked only while foobar2000 runs. The user name and password are only needed if you turned on authentication in Beefweb. `0` turns this off.
+- `vlcport`, `vlcpassword`: VLC's web interface. It's only used once a password is set; see [VLC's web interface](#local-music-players).
+
+Passwords in `settings.ini` are stored as plain text. The bridge never shows them on its pages or in its logs, and only sends them to players on this PC.
 
 If a new `host` or `port` can't be used, the app keeps listening where it was and shows a notification saying why.
 
@@ -75,6 +109,7 @@ If a new `host` or `port` can't be used, the app keeps listening where it was an
 - Hovering the tray icon shows the track widgets get, with the app and whether it is playing.
 - [http://127.0.0.1:5000/](http://127.0.0.1:5000/) shows a status page: what is playing, the endpoints and the settings in use. The original answered 404 there.
 - New tray items: **Edit settings**, **Open logs folder**, **Copy network address** and **Show startup notification**. Clicking the title opens the status page.
+- Reads AIMP 5, Winamp, WACUP, iTunes and Windows Media Player Legacy directly, and foobar2000 through Beefweb and VLC through its web interface when they're set up. Widgets get these players without plugins, and get the progress some plugins leave out, in the same JSON as before.
 
 ## Build
 

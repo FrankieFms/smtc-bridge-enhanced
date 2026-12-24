@@ -21,9 +21,9 @@ namespace SmtcBridge;
 /// does almost nothing while no widget is open.
 ///
 /// Sessions of apps in "ignoredapps" are left out, and an app in "preferredapps" that is playing becomes the current
-/// session. Without either setting the payload is exactly SMTC Bridge's.
+/// session. Direct player samples are merged at serialization time so the original Windows data stays available.
 /// </summary>
-public sealed class SessionBridge : IDisposable
+public sealed partial class SessionBridge : IDisposable
 {
     /// <summary>
     /// Media session objects come from other processes and hold native memory until the .NET finalizer releases them.
@@ -40,6 +40,8 @@ public sealed class SessionBridge : IDisposable
     /// <summary>A media read that failed, or a cover that couldn't be fetched, is tried again after this.</summary>
     static readonly TimeSpan MediaRetry = TimeSpan.FromSeconds(2);
     const int ThumbCacheSize = 8;
+    /// <summary>The longest the first request waits for the direct player readers; their HTTP calls time out at 0.8 s.</summary>
+    static readonly TimeSpan FirstPollWait = TimeSpan.FromSeconds(1.5);
 
     // Covers go out as base64 data URLs; the default encoder would escape every "+" as a six-character sequence.
     static readonly JsonWriterOptions WriterOptions = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -60,6 +62,25 @@ public sealed class SessionBridge : IDisposable
     volatile AppFilter _filter = AppFilter.None;
     volatile bool _filterChanged;
     volatile NowPlaying? _nowPlaying;
+    volatile PlayerOptions _options = new();
+    PlayerOptions? _runningOptions;
+    DirectPlayers? _players;
+    DirectTrack[] _samples = [];
+    volatile string[] _appIds = [];
+
+    internal void Configure(Settings settings)
+    {
+        var next = settings.Players;
+        var previous = _options;
+        if (previous.Native.SequenceEqual(next.Native, StringComparer.OrdinalIgnoreCase))
+            next = next with { Native = previous.Native };
+        if (next != previous)
+        {
+            _options = next;
+            if (_active) _ = RefreshSafeAsync(0, skipIfBusy: false);
+        }
+        SetFilter(settings.IgnoredApps, settings.PreferredApps);
+    }
 
     /// <summary>What the current session is playing, or null when nothing is or no widget is asking.</summary>
     public NowPlaying? Current => _nowPlaying;
@@ -107,18 +128,9 @@ public sealed class SessionBridge : IDisposable
     /// <summary>The app ids of the current sessions, each once, for the /sessions page, and whether "ignoredapps" hides each.</summary>
     public async Task<IReadOnlyList<(string AppId, bool Ignored)>> ListAppsAsync()
     {
-        await ToPool();
-        await _gate.WaitAsync();
-        try
-        {
-            _manager ??= await SessionManager.RequestAsync();
-            await ToPool();
-            if (_manager is null) return [];
-            var filter = _filter;
-            return _manager.GetSessions().Select(s => s.SourceAppUserModelId ?? "").Distinct()
-                .Select(id => (id, filter.IsIgnored(id))).ToList();
-        }
-        finally { _gate.Release(); }
+        await GetPayloadAsync();
+        var filter = _filter;
+        return _appIds.Select(id => (id, filter.IsIgnored(id))).ToList();
     }
 
     /// <summary>
@@ -170,6 +182,14 @@ public sealed class SessionBridge : IDisposable
         }
         finally { _gate.Release(); }
         await RefreshAsync(skipIfBusy: false);
+
+        // The refresh above started the direct player readers. Give their first poll a moment, so the first answer
+        // after a quiet spell already has, say, Winamp's progress instead of 0/0.
+        if (_players is { } players && !players.FirstPoll.IsCompleted)
+        {
+            await Task.WhenAny(players.FirstPoll, Task.Delay(FirstPollWait));
+            await RefreshAsync(skipIfBusy: false);
+        }
     }
 
     void Tick()
@@ -209,6 +229,11 @@ public sealed class SessionBridge : IDisposable
         _active = false;
         _tick?.Dispose();
         _tick = null;
+        _players?.Dispose();
+        _players = null;
+        _runningOptions = null;
+        _samples = [];
+        _appIds = [];
         if (_manager is not null)
         {
             _manager.SessionsChanged -= OnSessionsChanged;
@@ -255,6 +280,20 @@ public sealed class SessionBridge : IDisposable
         {
             if (!_active || _manager is null) return;
             var changed = false;
+            var options = _options;
+            if (_runningOptions != options)
+            {
+                _players?.Dispose();
+                _players = new DirectPlayers(options, () => _ = RefreshSafeAsync(0, skipIfBusy: true));
+                _players.Start();
+                _runningOptions = options;
+                changed = true;
+            }
+            if (_players is { } players && players.Latest != _samples)
+            {
+                _samples = players.Latest;
+                changed = true;
+            }
             if (_filterChanged)
             {
                 _filterChanged = false;
@@ -449,7 +488,10 @@ public sealed class SessionBridge : IDisposable
     byte[] Build()
     {
         var filter = _filter;
-        var visible = filter.Ignored.Count == 0 ? _entries : _entries.Where(e => !filter.IsIgnored(e.AppId)).ToList();
+        var all = _entries.Select(e => new Snapshot(e.AppId, e.Media, e.Playback, e.Timeline, e.LastError)).ToList();
+        MergePlayers(all, _samples);
+        _appIds = all.Select(e => e.AppId).Distinct().ToArray();
+        var visible = filter.Ignored.Count == 0 ? all : all.Where(e => !filter.IsIgnored(e.AppId)).ToList();
         var current = PickCurrent(visible, filter);
         UpdateNowPlaying(visible, current);
 
@@ -506,7 +548,7 @@ public sealed class SessionBridge : IDisposable
             w.WriteEndObject();
         }
         var payload = ms.ToArray();
-        if (Log.Verbose) DebugSnapshot(payload, visible, current);
+        if (Log.Verbose) DebugSnapshot(payload, all, visible, current);
         return payload;
     }
 
@@ -516,11 +558,11 @@ public sealed class SessionBridge : IDisposable
     /// Debug builds: logs what each session holds whenever that changes (the timeline aside, which changes constantly),
     /// and keeps the latest payload in logs\last-payload.json, with covers shortened to their type and length.
     /// </summary>
-    void DebugSnapshot(byte[] payload, List<Entry> visible, string? current)
+    void DebugSnapshot(byte[] payload, List<Snapshot> all, List<Snapshot> visible, string? current)
     {
         static string Cover(string? url) => url is null ? "none" : $"{url[..Math.Max(0, url.IndexOf(';'))]} {url.Length} chars";
-        var summary = $"current_session_id={current ?? "null"} (Windows picked {_current ?? "null"}), {_entries.Count} session(s)" +
-                      string.Concat(_entries.Select(e =>
+        var summary = $"current_session_id={current ?? "null"} (Windows picked {_current ?? "null"}), {all.Count} session(s)" +
+                      string.Concat(all.Select(e =>
                           $"\n    {e.AppId}{(visible.Contains(e) ? "" : " [ignored]")}: status={e.Playback.PlaybackStatus} " +
                           $"type={e.Playback.PlaybackType} title=\"{e.Media.Title}\" artist=\"{e.Media.Artist}\" " +
                           $"album=\"{e.Media.AlbumTitle}\" cover={Cover(e.Media.Thumbnail)} end={e.Timeline.EndTime} ms" +
@@ -544,20 +586,24 @@ public sealed class SessionBridge : IDisposable
     /// that is playing, in the order listed; else Windows' pick; and when Windows picked an ignored app, another session,
     /// playing ones first.
     /// </summary>
-    string? PickCurrent(List<Entry> visible, AppFilter filter)
+    string? PickCurrent(List<Snapshot> visible, AppFilter filter)
     {
         const int Playing = 4; // GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing
-        if (filter.IsEmpty) return _current;
         foreach (var wanted in filter.Preferred)
             if (visible.FirstOrDefault(e => e.Playback.PlaybackStatus == Playing && AppFilter.Matches(e.AppId, wanted)) is { } preferred)
                 return preferred.AppId;
-        if (_current is null || !filter.IsIgnored(_current)) return _current;
+        var windows = visible.FirstOrDefault(e => e.AppId == _current);
+        if (windows?.Playback.PlaybackStatus == Playing) return _current;
+        if (visible.FirstOrDefault(e => e.DirectOnly && e.Playback.PlaybackStatus == Playing) is { } direct)
+            return direct.AppId;
+        if (_current is null) return visible.FirstOrDefault(e => e.DirectOnly)?.AppId;
+        if (!filter.IsIgnored(_current)) return _current;
         return (visible.FirstOrDefault(e => e.Playback.PlaybackStatus == Playing)
                 ?? visible.FirstOrDefault(e => filter.IsPreferred(e.AppId))
                 ?? visible.FirstOrDefault())?.AppId;
     }
 
-    void UpdateNowPlaying(List<Entry> visible, string? currentId)
+    void UpdateNowPlaying(List<Snapshot> visible, string? currentId)
     {
         var e = currentId is null ? null : visible.FirstOrDefault(x => x.AppId == currentId);
         var now = e is null

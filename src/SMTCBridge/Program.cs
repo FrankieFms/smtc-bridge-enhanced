@@ -33,7 +33,7 @@ static class Program
         var settings = Settings.Load();
         Log.Debug($"Settings: {settings.Describe()}");
         using var sessions = new SessionBridge();
-        sessions.SetFilter(settings.IgnoredApps, settings.PreferredApps);
+        sessions.Configure(settings);
         using var server = new Server(settings, sessions);
         try { server.Start(); }
         catch (SocketException ex)
@@ -193,7 +193,7 @@ sealed class TrayContext : ApplicationContext
 
             _settings = next;
             Log.Debug($"Settings reloaded: {next.Describe()}");
-            _sessions.SetFilter(next.IgnoredApps, next.PreferredApps);
+            _sessions.Configure(next);
             var before = _server.Settings;
             var wasListening = _server.IsListening;
             try

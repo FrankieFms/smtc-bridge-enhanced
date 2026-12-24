@@ -341,7 +341,10 @@ sealed class Server : IDisposable
         if (settings.NetworkUrl is { } network) html.Append($"<dt>Network address</dt><dd>{E(network)}/now-playing</dd>");
         html.Append($"<dt>Allowed websites</dt><dd>{ListOrNone(settings.AllowedOrigins)}</dd>");
         html.Append($"<dt>Ignored apps</dt><dd>{ListOrNone(settings.IgnoredApps)}</dd>");
-        html.Append($"<dt>Preferred apps</dt><dd>{ListOrNone(settings.PreferredApps)}</dd></dl>");
+        html.Append($"<dt>Preferred apps</dt><dd>{ListOrNone(settings.PreferredApps)}</dd>");
+        html.Append($"<dt>Direct players</dt><dd>{ListOrNone(settings.Players.Native)}</dd>");
+        html.Append($"<dt>Beefweb</dt><dd>{(settings.Players.BeefwebPort > 0 ? $"Port {settings.Players.BeefwebPort}" : "Disabled")}</dd>");
+        html.Append($"<dt>VLC web interface</dt><dd>{(settings.Players.VlcPassword.Length > 0 && settings.Players.VlcPort > 0 ? $"Port {settings.Players.VlcPort}" : "Disabled")}</dd></dl>");
         html.Append("<p class='muted'>Change these with Edit settings in the tray menu. They apply as soon as settings.ini is saved.</p>");
         html.Append("</body></html>");
         return Encoding.UTF8.GetBytes(html.ToString());

@@ -34,6 +34,13 @@ sealed class Settings
             "; Apps shown first whenever they are playing, most wanted first, separated by commas, such as spotify, foobar2000."),
         (StartupNotificationKey, "true",
             "; Show a notification when SMTC Bridge starts: true or false."),
+        ("nativeplayers", "aimp, winamp, wacup, wmplayer, itunes",
+            "; Local player integrations. Remove any you don't want, or leave empty for none."),
+        ("beefwebport", "8880", "; Check foobar2000's Beefweb API on this PC. Set to 0 to disable."),
+        ("beefwebuser", "", "; Optional Beefweb username."),
+        ("beefwebpassword", "", "; Optional Beefweb password. Passwords in this file are plain text."),
+        ("vlcport", "8080", "; VLC's local web interface port. Only used with a password."),
+        ("vlcpassword", "", "; Leave blank to disable VLC web access. Use a unique password."),
     ];
 
     public static string FilePath => Path.Combine(AppContext.BaseDirectory, "settings.ini");
@@ -48,6 +55,7 @@ sealed class Settings
     /// <summary>Parts of app ids that become the current session while playing, most wanted first.</summary>
     public IReadOnlyList<string> PreferredApps { get; private set; } = [];
     public bool StartupNotification { get; private set; } = true;
+    public PlayerOptions Players { get; private set; } = new();
 
     /// <summary>True when other PCs can connect (host 0.0.0.0 or a network address).</summary>
     public bool ListensOnNetwork => !IPAddress.IsLoopback(BindAddress);
@@ -56,7 +64,7 @@ sealed class Settings
     public string Describe() =>
         $"host={Host} (binds {BindAddress}) port={Port} allowedorigins=[{string.Join(", ", AllowedOrigins)}] " +
         $"ignoredapps=[{string.Join(", ", IgnoredApps)}] preferredapps=[{string.Join(", ", PreferredApps)}] " +
-        $"startupnotification={StartupNotification} machine={Environment.MachineName}";
+        $"startupnotification={StartupNotification} {Players} machine={Environment.MachineName}";
 
     /// <summary>True when both listen on the same address and port.</summary>
     public bool SameEndpoint(Settings other) => BindAddress.Equals(other.BindAddress) && Port == other.Port;
@@ -123,6 +131,23 @@ sealed class Settings
             settings.AllowedOrigins = SplitList(origins).Select(o => o.TrimEnd('/')).ToList();
         if (values.TryGetValue("ignoredapps", out var ignored)) settings.IgnoredApps = SplitList(ignored);
         if (values.TryGetValue("preferredapps", out var preferred)) settings.PreferredApps = SplitList(preferred);
+
+        int PlayerPort(string key, int fallback)
+        {
+            if (!values.TryGetValue(key, out var raw)) return fallback;
+            if (int.TryParse(raw, out var number) && number is >= 0 and <= 65535) return number;
+            Log.Write($"settings.ini: invalid {key}, disabling this connection");
+            return 0;
+        }
+        settings.Players = new PlayerOptions
+        {
+            Native = values.TryGetValue("nativeplayers", out var names) ? SplitList(names).ToArray() : settings.Players.Native,
+            BeefwebPort = PlayerPort("beefwebport", 8880),
+            BeefwebUser = values.GetValueOrDefault("beefwebuser", ""),
+            BeefwebPassword = values.GetValueOrDefault("beefwebpassword", ""),
+            VlcPort = PlayerPort("vlcport", 8080),
+            VlcPassword = values.GetValueOrDefault("vlcpassword", "")
+        };
 
         if (values.TryGetValue(StartupNotificationKey, out var notify))
         {
