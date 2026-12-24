@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace SmtcBridge;
 
 public sealed partial class SessionBridge
@@ -12,6 +14,15 @@ public sealed partial class SessionBridge
                name.Equals(app[..^4], StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Uses a newer position than the player gave Windows. An older one may belong to the previous track.
+    /// </summary>
+    static TimelineSnap MovePosition(TimelineSnap timeline, double fraction, DateTimeOffset sampled) =>
+        timeline.EndTime > 0 && DateTimeOffset.TryParse(timeline.LastUpdatedTime, CultureInfo.InvariantCulture, out var updated) &&
+        sampled > updated
+            ? timeline with { Position = (long)(timeline.EndTime * fraction), LastUpdatedTime = PythonTime(sampled) }
+            : timeline;
+
     // Work on copies. Losing a direct source immediately restores the unmodified Windows session.
     static void MergePlayers(List<Snapshot> all, DirectTrack[] samples)
     {
@@ -19,6 +30,11 @@ public sealed partial class SessionBridge
         {
             int index = all.FindIndex(s => SamePlayer(s.AppId, track.App));
             var existing = index < 0 ? null : all[index];
+            if (track.Fraction is { } fraction)
+            {
+                if (existing != null) all[index] = existing with { Timeline = MovePosition(existing.Timeline, fraction, track.Sampled) };
+                continue;
+            }
             var media = existing?.Media;
             var missing = media == null || media == MediaSnap.Missing || media.Title.Length == 0;
             if (missing && track.Title.Length == 0) continue;

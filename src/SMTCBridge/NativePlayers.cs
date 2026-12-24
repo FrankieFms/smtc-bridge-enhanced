@@ -27,16 +27,32 @@ internal sealed class NativePlayers : NativeWindow, IDisposable
     {
         nint h = 0;
         while ((h = FindWindowEx(0, h, className, null)) != 0)
-        {
-            GetWindowThreadProcessId(h, out var id);
-            try
-            {
-                using var p = Process.GetProcessById(id);
-                if (name.Equals(p.ProcessName, StringComparison.OrdinalIgnoreCase)) return h;
-            }
-            catch (ArgumentException) { } // player closed during enumeration
-        }
+            if (OwnedBy(h, name)) return h;
         return 0;
+    }
+
+    static bool OwnedBy(nint window, string name)
+    {
+        GetWindowThreadProcessId(window, out var id);
+        try
+        {
+            using var p = Process.GetProcessById(id);
+            return name.Equals(p.ProcessName, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (ArgumentException) { return false; } // player closed during enumeration
+    }
+
+    /// <summary>A Store app's own window. Windows keeps it inside a frame window, except while it is minimised.</summary>
+    public static nint CoreWindow(string name)
+    {
+        const string core = "Windows.UI.Core.CoreWindow";
+        nint frame = 0;
+        while ((frame = FindWindowEx(0, frame, "ApplicationFrameWindow", null)) != 0)
+        {
+            var inside = FindWindowEx(frame, 0, core, null);
+            if (inside != 0 && OwnedBy(inside, name)) return inside;
+        }
+        return Window(core, name);
     }
 
     /// <summary>The process owning a window of this class, or 0. A minimised window is visible, one in the tray isn't.</summary>

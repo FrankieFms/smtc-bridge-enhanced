@@ -42,7 +42,7 @@ The bridge reads the sessions that players publish to Windows. For players that 
 | Winamp 5.9.2 | Out of the box, read directly: title, artist and progress, including seeks. Add [gen_smtcinterop 1.0](https://github.com/laszlolukacs/gen_smtcinterop/releases/tag/v1.0) for artwork | `winamp` |
 | WACUP 1.99.59.25734 x86 and x64 | Out of the box, read directly: title, artist and progress, including seeks. For artwork, clear **Only enable when WACUP is not the active program** in **Preferences → General → Windows 10 \| 11** | `wacup` |
 | iTunes 12.13.12 | Out of the box, read directly: title, artist, album, artwork, progress, including seeks. Tested with the version from Apple's website, not the Microsoft Store one | `itunes` |
-| Media Player 11.2610 (Windows 11) | Out of the box: title, artist, album, artwork, progress. After a seek, progress can take a few seconds to catch up | `zunemusic` |
+| Media Player 11.2610 (Windows 11) | Out of the box: title, artist, album, artwork and progress, including seeks (`mediaplayer` in `nativeplayers`) | `zunemusic` |
 | Windows Media Player Legacy | Read directly: title, artist, album, progress. No artwork | `wmplayer` |
 | VLC 3.0.24 | Turn on VLC's web interface and set `vlcpassword` (see below), or add [Windows SMTC integration](https://github.com/spmn/vlc-win10smtc) | `vlc` |
 | MusicBee 3.6.9202 | Needs a plugin. [HenryPDT's Media Control plugin](https://github.com/HenryPDT/mb_MediaControl/releases/tag/1.0) also supplies progress | `musicbee` |
@@ -65,7 +65,7 @@ allowedorigins = https://widgets.nutty.gg
 ignoredapps =
 preferredapps =
 startupnotification = true
-nativeplayers = aimp, winamp, wacup, wmplayer, itunes
+nativeplayers = aimp, winamp, wacup, wmplayer, itunes, mediaplayer
 beefwebport = 8880
 beefwebuser =
 beefwebpassword =
@@ -109,6 +109,7 @@ If a new `host` or `port` can't be used, the app keeps listening where it was an
 - Hovering the tray icon shows the track widgets get, with the app and whether it is playing.
 - [http://127.0.0.1:5000/](http://127.0.0.1:5000/) shows a status page: what is playing, the endpoints and the settings in use. The original answered 404 there.
 - New tray items: **Edit settings**, **Open logs folder**, **Copy network address** and **Show startup notification**. Clicking the title opens the status page.
+- Follows seeks in Windows 11's Media Player within about a second. The player itself only reports its position about every six seconds.
 - Reads AIMP 5, Winamp, WACUP, iTunes and Windows Media Player Legacy directly, and foobar2000 through Beefweb and VLC through its web interface when they're set up. Widgets get these players without plugins, and get the progress some plugins leave out, in the same JSON as before.
 
 ## Build

@@ -4,7 +4,7 @@ namespace SmtcBridge;
 
 internal sealed record PlayerOptions
 {
-    public string[] Native { get; init; } = ["aimp", "winamp", "wacup", "wmplayer", "itunes"];
+    public string[] Native { get; init; } = ["aimp", "winamp", "wacup", "wmplayer", "itunes", "mediaplayer"];
     public int BeefwebPort { get; init; } = 8880;
     public string BeefwebUser { get; init; } = "";
     public string BeefwebPassword { get; init; } = "";
@@ -20,6 +20,8 @@ internal sealed record DirectTrack(string App, string Title, string Artist, stri
     bool Playing, long Position, long Duration, string? Cover = null, double Rate = 1)
 {
     public DateTimeOffset Sampled { get; } = DateTimeOffset.UtcNow;
+    /// <summary>Set when only the position is known, as a part of the duration (0 to 1). It never adds a session.</summary>
+    public double? Fraction { get; init; }
 }
 
 /// <summary>
@@ -49,6 +51,7 @@ internal sealed class DirectPlayers(PlayerOptions options, Action changed) : IDi
             using var native = new NativePlayers();
             using var legacy = new LegacyPlayer();
             using var itunes = new ITunesPlayer();
+            var slider = new MediaPlayerSlider();
             using var beefweb = new HttpPlayer("foobar2000", options.BeefwebPort, options.BeefwebUser, options.BeefwebPassword);
             using var vlc = new HttpPlayer("vlc", options.VlcPort, "", options.VlcPassword);
             using var timer = new System.Windows.Forms.Timer { Interval = 1000 };
@@ -65,6 +68,7 @@ internal sealed class DirectPlayers(PlayerOptions options, Action changed) : IDi
                 if (beefweb.Latest is { } fb) all.Add(fb);
                 if (vlc.Latest is { } video) all.Add(video);
                 if (itunes.Latest is { } song) all.Add(song);
+                if (slider.Latest is { } seek) all.Add(seek);
                 if (all.SequenceEqual(_latest)) return;
                 _latest = all.ToArray();
                 changed();
@@ -96,7 +100,8 @@ internal sealed class DirectPlayers(PlayerOptions options, Action changed) : IDi
                 var video = options.VlcPassword.Length != 0 && options.VlcPort > 0
                     ? vlc.PollAsync(Publish, _stop.Token) : Task.CompletedTask;
                 var song = options.Enabled("itunes") ? itunes.PollAsync(Publish, _stop.Token) : Task.CompletedTask;
-                await Task.WhenAll(foo, video, song);
+                var seek = options.Enabled("mediaplayer") ? slider.PollAsync(Publish, _stop.Token) : Task.CompletedTask;
+                await Task.WhenAll(foo, video, song, seek);
                 _ready.TrySetResult();
             }
             timer.Tick += (_, _) => _ = PollAsync();

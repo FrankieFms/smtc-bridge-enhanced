@@ -34,7 +34,7 @@ sealed class Settings
             "; Apps shown first whenever they are playing, most wanted first, separated by commas, such as spotify, foobar2000."),
         (StartupNotificationKey, "true",
             "; Show a notification when SMTC Bridge starts: true or false."),
-        ("nativeplayers", "aimp, winamp, wacup, wmplayer, itunes",
+        ("nativeplayers", "aimp, winamp, wacup, wmplayer, itunes, mediaplayer",
             "; Local player integrations. Remove any you don't want, or leave empty for none."),
         ("beefwebport", "8880", "; Check foobar2000's Beefweb API on this PC. Set to 0 to disable."),
         ("beefwebuser", "", "; Optional Beefweb username."),
