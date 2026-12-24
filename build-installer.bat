@@ -6,11 +6,11 @@ rem Builds the exe that needs the .NET 10 Desktop Runtime, then the installer ar
 rem when it is missing. Needs the .NET 10 SDK and Inno Setup 6.3 or newer: https://jrsoftware.org/isdl.php
 
 set "ISCC="
-for %%P in ("%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" "%ProgramFiles%\Inno Setup 6\ISCC.exe" "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe") do (
+for %%V in (6 7) do for %%P in ("%ProgramFiles(x86)%\Inno Setup %%V\ISCC.exe" "%ProgramFiles%\Inno Setup %%V\ISCC.exe" "%LOCALAPPDATA%\Programs\Inno Setup %%V\ISCC.exe") do (
     if exist %%P set "ISCC=%%~P"
 )
 if not defined ISCC (
-    echo Inno Setup 6 was not found. Install it from https://jrsoftware.org/isdl.php
+    echo Inno Setup 6 or 7 was not found. Install it from https://jrsoftware.org/isdl.php
     pause
     exit /b 1
 )
