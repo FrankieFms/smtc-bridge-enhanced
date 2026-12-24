@@ -15,7 +15,7 @@ internal sealed class LegacyPlayer : IDisposable
     public DirectTrack? Read()
     {
         // A remote control can keep the playback engine alive. Detach when the player window closes.
-        if (!DirectPlayers.Running("wmplayer", requireWindow: true))
+        if (!NativePlayers.HasMainWindow("wmplayer", "WMPlayerApp", "WMP Skin Host", "WMP Skin Host BIDI"))
         {
             Dispose();
             _nextAttach = 0;

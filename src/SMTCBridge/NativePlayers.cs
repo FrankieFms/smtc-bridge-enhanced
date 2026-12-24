@@ -65,6 +65,24 @@ internal sealed class NativePlayers : NativeWindow, IDisposable
         return id;
     }
 
+    /// <summary>Whether the program has its main window open. It is found by the classes its windows can have.</summary>
+    public static bool HasMainWindow(string name, params string[] classes)
+    {
+        foreach (var className in classes)
+        {
+            var h = Window(className, name);
+            if (h == 0) continue;
+            GetWindowThreadProcessId(h, out var id);
+            try
+            {
+                using var p = Process.GetProcessById(id);
+                if (p.MainWindowHandle != 0) return true;
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { } // it has just closed
+        }
+        return false;
+    }
+
     static int Query(nint h, int message, int parameter, nint command = 0)
     {
         // SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT. A disappearing or hung player is an absent sample.

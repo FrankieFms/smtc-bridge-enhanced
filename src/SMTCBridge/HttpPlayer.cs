@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Text.Json;
 
 namespace SmtcBridge;
@@ -7,8 +8,9 @@ namespace SmtcBridge;
 internal sealed class HttpPlayer : IDisposable
 {
     readonly string _name;
+    readonly int _port;
     readonly HttpClient _client;
-    bool _busy;
+    bool _busy, _connected;
     long _nextAttempt;
     string? _artKey, _cover;
     long _retryArt;
@@ -17,6 +19,7 @@ internal sealed class HttpPlayer : IDisposable
     public HttpPlayer(string name, int port, string user, string password)
     {
         _name = name;
+        _port = port;
         var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false, UseCookies = false };
         if (user.Length != 0 || password.Length != 0)
         {
@@ -38,8 +41,12 @@ internal sealed class HttpPlayer : IDisposable
         _busy = true;
         try
         {
-            if (!DirectPlayers.Running(_name))
+            // Nothing listens when the player is closed or has no web interface. Looking for that first is much cheaper
+            // than listing processes, or than a refused connection, which Windows retries until the timeout. Once the
+            // player has answered, its next failed answer shows that it closed.
+            if (!_connected && !(Listening() && DirectPlayers.Running(_name)))
             {
+                _nextAttempt = Environment.TickCount64 + 5000;
                 _cover = _artKey = null;
                 if (Latest != null) { Latest = null; publish(); }
                 return;
@@ -49,6 +56,7 @@ internal sealed class HttpPlayer : IDisposable
                 "api/player?columns=" + Uri.EscapeDataString("%title%,[%artist%],[%album%],[%album artist%]");
             var json = await _client.GetByteArrayAsync(url, stop);
             using var doc = JsonDocument.Parse(json);
+            _connected = true;
             var track = vlc ? ReadVlc(doc.RootElement) : ReadBeefweb(doc.RootElement.GetProperty("player"));
             if (stop.IsCancellationRequested) return;
             if (track == null)
@@ -81,6 +89,7 @@ internal sealed class HttpPlayer : IDisposable
         }
         catch (Exception ex) when (!stop.IsCancellationRequested)
         {
+            _connected = false;
             _nextAttempt = Environment.TickCount64 + 5000;
             if (Latest != null) { Latest = null; publish(); }
             Log.Debug($"{_name} local API unavailable ({ex.GetType().Name}), retrying in 5 seconds");
@@ -88,6 +97,9 @@ internal sealed class HttpPlayer : IDisposable
         catch (Exception) when (stop.IsCancellationRequested) { }
         finally { _busy = false; }
     }
+
+    bool Listening() =>
+        IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(l => l.Port == _port);
 
     static string Text(JsonElement element, string key) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(key, out var p) && p.ValueKind == JsonValueKind.String

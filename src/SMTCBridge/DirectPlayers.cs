@@ -120,13 +120,13 @@ internal sealed class DirectPlayers(PlayerOptions options, Action changed) : IDi
         return process.SessionId;
     }
 
-    internal static bool Running(string name, bool requireWindow = false)
+    /// <summary>Slow: Windows collects every process and thread, 5 ms on a busy PC. Not for every poll.</summary>
+    internal static bool Running(string name)
     {
         var processes = Process.GetProcessesByName(name);
         try
         {
-            return processes.Any(p => p.SessionId == SessionId &&
-                (!requireWindow || p.MainWindowHandle != IntPtr.Zero));
+            return processes.Any(p => p.SessionId == SessionId);
         }
         finally { foreach (var p in processes) p.Dispose(); }
     }
