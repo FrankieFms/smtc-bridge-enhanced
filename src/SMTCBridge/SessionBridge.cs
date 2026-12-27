@@ -51,8 +51,8 @@ public sealed partial class SessionBridge : IDisposable
     static readonly TimeSpan ConnectLimit = TimeSpan.FromSeconds(2), RenewLimit = TimeSpan.FromSeconds(0.5);
     static readonly TimeSpan ReconnectEvery = TimeSpan.FromSeconds(10);
     /// <summary>
-    /// A working connection is only replaced as a precaution when it is older than this. Each new one leaves a few
-    /// kilobytes behind in Windows' code, so this must not happen all the time.
+    /// Only when <see cref="MediaService"/> can't tell whether the service restarted: a connection older than this is
+    /// replaced as a precaution. Each new one leaves a few kilobytes behind in Windows' code, so not more often.
     /// </summary>
     static readonly TimeSpan RenewAfter = TimeSpan.FromMinutes(5);
     const int RpcServerUnavailable = unchecked((int)0x800706BA), RpcCallFailed = unchecked((int)0x800706BE),
@@ -86,6 +86,9 @@ public sealed partial class SessionBridge : IDisposable
     /// <summary>The next refresh gets a new manager, for when the Windows service behind the old one has gone.</summary>
     bool _reconnect;
     DateTime _nextReconnect, _connectedAt;
+    readonly MediaService _service = new();
+    /// <summary>The service's process when <see cref="_manager"/> was made, or null when unknown.</summary>
+    int? _servicePid;
     bool _listFailed;
     volatile byte[]? _payload;
     int _ticks;
@@ -255,9 +258,19 @@ public sealed partial class SessionBridge : IDisposable
         Unsubscribe();
         _manager = manager;
         _connectedAt = DateTime.UtcNow;
+        _servicePid = _service.ProcessId;
     }
 
-    bool IsConnectionOld => DateTime.UtcNow - _connectedAt > RenewAfter;
+    bool IsConnectionOld => _servicePid is null && DateTime.UtcNow - _connectedAt > RenewAfter;
+
+    /// <summary>Connects again with the next refresh, but not again and again when that doesn't help.</summary>
+    void ServiceGone()
+    {
+        if (DateTime.UtcNow < _nextReconnect) return;
+        Log.Write("Windows' media session service has gone or restarted, connecting again");
+        _nextReconnect = DateTime.UtcNow + ReconnectEvery;
+        _reconnect = _rebuildPending = true;
+    }
 
     /// <summary>Call with the gate held.</summary>
     void Subscribe()
@@ -411,8 +424,8 @@ public sealed partial class SessionBridge : IDisposable
             var full = now - _lastFullRead > FullReadEvery;
             if (full) _lastFullRead = now;
 
-            // After the Windows service behind them restarted, an old manager still lists the sessions it had. Reading those
-            // fails, which is noticed below. With no sessions nothing would fail, so then a new one is requested now and then.
+            // After the Windows service behind them restarted, an old manager still lists the sessions it had, and no new ones.
+            if (_manager is not null && _servicePid is { } pid && _service.ProcessId != pid) ServiceGone();
             if (full && _entries.Count == 0 && IsConnectionOld) _reconnect = _rebuildPending = true;
 
             if (_rebuildPending)
@@ -466,12 +479,7 @@ public sealed partial class SessionBridge : IDisposable
                     if (e.LastError is null) Log.Write($"Reading {e.AppId} failed: {ex.Message}"); // once, until it works again
                     e.LastError = ex.Message;
                     e.RecheckAt ??= DateTime.UtcNow + RetryAfter(ex);
-                    if (ex.HResult is RpcServerUnavailable or RpcCallFailed && DateTime.UtcNow >= _nextReconnect)
-                    {
-                        Log.Write("Windows' media session service has gone, connecting again");
-                        _nextReconnect = DateTime.UtcNow + ReconnectEvery;
-                        _reconnect = _rebuildPending = true;
-                    }
+                    if (ex.HResult is RpcServerUnavailable or RpcCallFailed) ServiceGone();
                 }
             }
 
@@ -852,6 +860,7 @@ public sealed partial class SessionBridge : IDisposable
         if (!held) Log.Write("A media session read was still running at exit; stopping anyway");
         try { StopTracking(); }
         finally { if (held) _gate.Release(); }
+        _service.Dispose();
     }
 
     /// <summary>One media session and what was last read from it.</summary>
