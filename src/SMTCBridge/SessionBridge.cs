@@ -39,6 +39,12 @@ public sealed partial class SessionBridge : IDisposable
     static readonly TimeSpan CoverRecheck = TimeSpan.FromSeconds(2);
     /// <summary>A media read that failed, or a cover that couldn't be fetched, is tried again after this.</summary>
     static readonly TimeSpan MediaRetry = TimeSpan.FromSeconds(2);
+    /// <summary>The longest one read of a player's media may take. A player that hangs would otherwise hold up all others.</summary>
+    static readonly TimeSpan ReadLimit = TimeSpan.FromSeconds(5);
+    /// <summary>While such a read still hasn't ended, the player is only tried again after this.</summary>
+    static readonly TimeSpan HungRetry = TimeSpan.FromMinutes(1);
+    static readonly TimeSpan ReconnectEvery = TimeSpan.FromSeconds(10);
+    const int RpcServerUnavailable = unchecked((int)0x800706BA), RpcCallFailed = unchecked((int)0x800706BE);
     const int ThumbCacheSize = 8;
     /// <summary>The longest the first request waits for the direct player readers; their HTTP calls time out at 0.8 s.</summary>
     static readonly TimeSpan FirstPollWait = TimeSpan.FromSeconds(1.5);
@@ -57,6 +63,11 @@ public sealed partial class SessionBridge : IDisposable
     DateTime _lastFullRead;
     /// <summary>Windows' own pick of the current session.</summary>
     string? _current;
+    bool _currentFailed;
+    /// <summary>Set when the Windows service behind the sessions has gone; the next refresh connects to the new one.</summary>
+    bool _reconnect;
+    DateTime _nextReconnect;
+    string? _lastListError;
     volatile byte[]? _payload;
     int _ticks;
     volatile AppFilter _filter = AppFilter.None;
@@ -159,15 +170,7 @@ public sealed partial class SessionBridge : IDisposable
         try
         {
             if (_active) return;
-            _manager ??= await SessionManager.RequestAsync();
-            await ToPool();
-            if (_manager is null)
-            {
-                _payload = ErrorPayload("media session manager unavailable");
-                return;
-            }
-            _manager.SessionsChanged += OnSessionsChanged;
-            _manager.CurrentSessionChanged += OnCurrentChanged;
+            await ConnectAsync();
             _rebuildPending = true;
             _lastFullRead = DateTime.UtcNow;
             _payload = null;
@@ -192,6 +195,55 @@ public sealed partial class SessionBridge : IDisposable
             await Task.WhenAny(players.FirstPoll, Task.Delay(FirstPollWait));
             await RefreshAsync(skipIfBusy: false);
         }
+    }
+
+    /// <summary>Gets Windows' media session manager and listens to it. Call with the gate held.</summary>
+    async Task<SessionManager> ConnectAsync()
+    {
+        var manager = await SessionManager.RequestAsync().AsTask().WaitAsync(ReadLimit);
+        await ToPool();
+        if (manager is null) throw new InvalidOperationException("media session manager unavailable");
+        manager.SessionsChanged += OnSessionsChanged;
+        manager.CurrentSessionChanged += OnCurrentChanged;
+        return _manager = manager;
+    }
+
+    /// <summary>Call with the gate held.</summary>
+    void Disconnect()
+    {
+        if (_manager is not { } manager) return;
+        _manager = null;
+        try
+        {
+            manager.SessionsChanged -= OnSessionsChanged;
+            manager.CurrentSessionChanged -= OnCurrentChanged;
+        }
+        catch { /* the Windows service behind it may be gone */ }
+    }
+
+    /// <summary>
+    /// The current sessions. After the Windows service behind them restarted, the old manager keeps listing the sessions
+    /// it had, and reading those fails, so a new manager is requested. Call with the gate held.
+    /// </summary>
+    async Task<IReadOnlyList<Session>> ListSessionsAsync()
+    {
+        if (_reconnect)
+        {
+            Log.Write("Windows' media session service has restarted, connecting again");
+            _reconnect = false;
+            _nextReconnect = DateTime.UtcNow + ReconnectEvery;
+            Disconnect();
+        }
+        if (_manager is { } manager)
+        {
+            try { return manager.GetSessions(); }
+            catch (Exception ex)
+            {
+                Log.Write($"Windows' media session manager failed, connecting again: {ex.Message}");
+                Disconnect();
+            }
+        }
+        return (await ConnectAsync()).GetSessions();
     }
 
     void Tick()
@@ -236,11 +288,7 @@ public sealed partial class SessionBridge : IDisposable
         _runningOptions = null;
         _samples = [];
         _appIds = [];
-        if (_manager is not null)
-        {
-            _manager.SessionsChanged -= OnSessionsChanged;
-            _manager.CurrentSessionChanged -= OnCurrentChanged;
-        }
+        Disconnect();
         foreach (var e in _entries) e.Unsubscribe();
         _entries = new();
         _thumbs.Clear();
@@ -281,7 +329,7 @@ public sealed partial class SessionBridge : IDisposable
         else await _gate.WaitAsync();
         try
         {
-            if (!_active || _manager is null) return;
+            if (!_active) return;
             var changed = false;
             var options = _options;
             if (_runningOptions != options)
@@ -306,7 +354,7 @@ public sealed partial class SessionBridge : IDisposable
             if (_rebuildPending)
             {
                 // Sessions come and go rarely, so every entry is made again; the cover cache spares re-encoding art.
-                var sessions = _manager.GetSessions();
+                var sessions = await ListSessionsAsync();
                 foreach (var e in _entries) e.Unsubscribe();
                 _entries = sessions
                     .Select(s => new Entry(s,
@@ -340,7 +388,8 @@ public sealed partial class SessionBridge : IDisposable
                         e.Timeline = timeline;
                         changed = true;
                     }
-                    if (full || (e.MediaDirty && Environment.TickCount64 - e.MediaDirtyAt >= MediaSettleMs))
+                    if (!e.IsHung(now) &&
+                        (full || (e.MediaDirty && Environment.TickCount64 - e.MediaDirtyAt >= MediaSettleMs)))
                     {
                         e.MediaDirty = false;
                         await ReadMediaAsync(e);
@@ -356,18 +405,32 @@ public sealed partial class SessionBridge : IDisposable
                     if (e.LastError != ex.Message) Log.Write($"Reading {e.AppId} failed: {ex.Message}");
                     e.LastError = ex.Message;
                     e.RecheckAt ??= DateTime.UtcNow + MediaRetry;
+                    if (ex.HResult is RpcServerUnavailable or RpcCallFailed && DateTime.UtcNow >= _nextReconnect)
+                        _reconnect = _rebuildPending = true;
                 }
             }
 
-            string? current = null;
-            try { current = _manager.GetCurrentSession()?.SourceAppUserModelId; } catch { }
+            var current = _current;
+            try
+            {
+                current = _manager?.GetCurrentSession()?.SourceAppUserModelId;
+                _currentFailed = false;
+            }
+            catch
+            {
+                // Either that session has just closed, or the manager is dead; listing the sessions again finds out.
+                if (!_currentFailed) _rebuildPending = true;
+                _currentFailed = true;
+            }
             if (current != _current) { _current = current; changed = true; }
 
             if (changed || _payload is null) _payload = Build();
+            _lastListError = null;
         }
         catch (Exception ex)
         {
-            Log.Write($"Listing media sessions failed: {ex.Message}");
+            if (_lastListError != ex.Message) Log.Write($"Listing media sessions failed: {ex.Message}"); // once, not every second
+            _lastListError = ex.Message;
             _payload = ErrorPayload(ex.Message);
         }
         finally { _gate.Release(); }
@@ -375,7 +438,7 @@ public sealed partial class SessionBridge : IDisposable
 
     async Task ReadMediaAsync(Entry e)
     {
-        var props = await e.Session.TryGetMediaPropertiesAsync();
+        var props = await LimitAsync(e, () => e.Session.TryGetMediaPropertiesAsync().AsTask());
         await ToPool();
         if (props is null)
         {
@@ -384,7 +447,8 @@ public sealed partial class SessionBridge : IDisposable
             return;
         }
         var key = $"{props.Title}\u0001{props.Artist}\u0001{props.AlbumTitle}";
-        if (key != e.TrackKey)
+        var sameTrack = key == e.TrackKey;
+        if (!sameTrack)
         {
             e.TrackKey = key;
             e.RecheckAt = DateTime.UtcNow + CoverRecheck;
@@ -392,11 +456,18 @@ public sealed partial class SessionBridge : IDisposable
         // The text goes out even when the cover or genres can't be read: the cover is an object the player hands over,
         // and fetching it may fail where the title doesn't. Without this, one failure left the whole track "Unknown".
         var genres = TryRead(() => props.Genres?.ToArray(), e, "genres") ?? [];
-        var thumb = TryRead(() => props.Thumbnail, e, "cover");
+        string? cover;
+        try { cover = DropLeftoverCover(e.AppId, props.Artist, await ReadThumbAsync(e, props.Thumbnail)); }
+        catch (Exception ex)
+        {
+            await ToPool();
+            ReadFailed(e, "cover", ex);
+            cover = sameTrack ? e.Media.Thumbnail : null; // one failed read must not take away a cover already shown
+        }
         e.Media = new MediaSnap(
             props.Title ?? "", props.Artist ?? "", props.AlbumTitle ?? "", props.AlbumArtist ?? "",
             props.TrackNumber, props.AlbumTrackCount, genres, props.Subtitle ?? "",
-            DropLeftoverCover(e.AppId, props.Artist, await ReadThumbAsync(thumb, e.AppId)));
+            cover);
     }
 
     /// <summary>
@@ -418,55 +489,73 @@ public sealed partial class SessionBridge : IDisposable
         try { return read(); }
         catch (Exception ex)
         {
-            var message = $"Could not read the {what} of {e.AppId}: {ex.Message}";
-            if (e.LastPropertyError != message) Log.Write(message); // once, not on every retry
-            e.LastPropertyError = message;
-            e.RecheckAt ??= DateTime.UtcNow + MediaRetry;
+            ReadFailed(e, what, ex);
             return null;
+        }
+    }
+
+    static void ReadFailed(Entry e, string what, Exception ex)
+    {
+        var message = $"Could not read the {what} of {e.AppId}: {ex.Message}";
+        if (e.LastPropertyError != message) Log.Write(message); // once, not on every retry
+        e.LastPropertyError = message;
+        e.RecheckAt ??= DateTime.UtcNow + MediaRetry;
+    }
+
+    /// <summary>
+    /// Runs a read that waits for the player, for at most <see cref="ReadLimit"/>; then it throws TimeoutException and the
+    /// player is left alone for a while, as the other players wait during each try. The read gets its own thread, because
+    /// the call itself can block too.
+    /// </summary>
+    static async Task<T> LimitAsync<T>(Entry e, Func<Task<T>> read)
+    {
+        var task = Task.Run(read);
+        try { return await task.WaitAsync(ReadLimit); }
+        catch (TimeoutException) when (!task.IsCompleted)
+        {
+            e.HungRead = task;
+            e.HungSince = DateTime.UtcNow;
+            throw;
         }
     }
 
     /// <summary>
     /// The cover as a data URL. Large artwork is scaled down first (SMTC Bridge sends it at full size on every request),
-    /// and recently seen covers are not encoded again.
+    /// and recently seen covers are not encoded again. Null when there is none; throws when it can't be read.
     /// </summary>
-    async Task<string?> ReadThumbAsync(IRandomAccessStreamReference? thumb, string appId)
+    async Task<string?> ReadThumbAsync(Entry e, IRandomAccessStreamReference? thumb)
     {
         if (thumb is null) return null;
-        try
-        {
-            byte[] bytes;
-            string type;
-            using (var stream = await thumb.OpenReadAsync())
-            {
-                await ToPool();
-                if (stream.Size is 0 or > 20_000_000) return null;
-                type = stream.ContentType;
-                using var net = stream.AsStreamForRead();
-                using var ms = new MemoryStream();
-                await net.CopyToAsync(ms);
-                bytes = ms.ToArray();
-            }
+        var (bytes, type) = await LimitAsync(e, () => LoadThumbAsync(thumb));
+        await ToPool();
+        if (bytes is null) return null;
 
-            var hash = Convert.ToHexString(SHA1.HashData(bytes));
-            for (var node = _thumbs.First; node is not null; node = node.Next)
-            {
-                if (node.Value.Hash != hash) continue;
-                _thumbs.Remove(node);
-                _thumbs.AddFirst(node);
-                return node.Value.Url;
-            }
-
-            var url = Thumbnail.ToDataUrl(bytes, type);
-            _thumbs.AddFirst((hash, url));
-            while (_thumbs.Count > ThumbCacheSize) _thumbs.RemoveLast();
-            return url;
-        }
-        catch (Exception ex)
+        var hash = Convert.ToHexString(SHA1.HashData(bytes));
+        for (var node = _thumbs.First; node is not null; node = node.Next)
         {
-            Log.Write($"Cover read failed for {appId}: {ex.Message}");
-            return null;
+            if (node.Value.Hash != hash) continue;
+            _thumbs.Remove(node);
+            _thumbs.AddFirst(node);
+            return node.Value.Url;
         }
+
+        var url = Thumbnail.ToDataUrl(bytes, type);
+        _thumbs.AddFirst((hash, url));
+        while (_thumbs.Count > ThumbCacheSize) _thumbs.RemoveLast();
+        return url;
+    }
+
+    /// <summary>The player's own bytes. It can go on after its caller stopped waiting, so it uses nothing of this class.</summary>
+    static async Task<(byte[]? Bytes, string? Type)> LoadThumbAsync(IRandomAccessStreamReference thumb)
+    {
+        using var stream = await thumb.OpenReadAsync();
+        await ToPool();
+        if (stream.Size is 0 or > 20_000_000) return default;
+        var type = stream.ContentType;
+        using var net = stream.AsStreamForRead();
+        using var ms = new MemoryStream();
+        await net.CopyToAsync(ms);
+        return (ms.ToArray(), type);
     }
 
     static PlaybackSnap ReadPlayback(Session s)
@@ -677,6 +766,9 @@ public sealed partial class SessionBridge : IDisposable
         public TimelineSnap Timeline = TimelineSnap.Missing;
         public string TrackKey = "";
         public DateTime? RecheckAt;
+        /// <summary>The last read that took too long; it may end later.</summary>
+        public Task? HungRead;
+        public DateTime HungSince;
         public string? LastError;
         public string? LastPropertyError;
         public volatile bool MediaDirty = true;
@@ -697,6 +789,9 @@ public sealed partial class SessionBridge : IDisposable
             Session.PlaybackInfoChanged += _onPlayback;
             Session.TimelinePropertiesChanged += _onTimeline;
         }
+
+        public bool IsHung(DateTime now) =>
+            HungRead is { } read && now - HungSince < (read.IsCompleted ? FullReadEvery : HungRetry);
 
         public void MarkMediaDirty(bool settled)
         {
