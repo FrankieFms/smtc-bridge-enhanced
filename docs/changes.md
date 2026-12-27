@@ -1,0 +1,23 @@
+# Changes from SMTC Bridge
+
+- Runs as one self-contained exe, without Python. It starts at once instead of unpacking itself to a temp folder on every launch.
+- Reads the media sessions only when they change, and only while a widget is asking. The original read every session and its cover again on every request.
+- Large covers are scaled down before they are sent. The data URL names the cover's real format instead of always JPEG.
+- Only websites in `allowedorigins` can read the data. The original allowed every website.
+- Refuses requests addressed to a domain name other than localhost or this PC's name, which blocks DNS rebinding attacks.
+- `/now-playing/` and `/sessions/` work with a trailing slash; in the original they returned 404.
+- If the port is taken, a message says so. The original wrote `error.txt` and kept running without a server.
+- Starting it a second time says it is already running. The original recorded that as a crash, and allowed two different versions to run at once.
+- Crash logs go in a `logs` folder next to the exe, not in whatever folder the app was started from. `logs\smtc-bridge.log` records what the app did.
+- "Start with Windows" works when the exe's path contains an apostrophe. It is only ticked when Windows starts this app; if the original SMTC Bridge is set to start instead, turning it on replaces that.
+- `os` reports `Windows 11` on Windows 11.
+- App names on the `/sessions` page are HTML-escaped.
+- Firefox, Pear Desktop and YTMDesktop are shown by name on the bridge's own pages and in the tray, not only by their ids. When Firefox moves from a song to a page without artwork, the old cover it leaves behind is dropped.
+- `ignoredapps` and `preferredapps` choose which app widgets show, when Windows picks the wrong one (a Discord call, a browser tab, a game).
+- Settings apply when `settings.ini` is saved; no restart.
+- The startup notification can be turned off.
+- Hovering the tray icon shows the track widgets get, with the app and whether it is playing.
+- [http://127.0.0.1:5000/](http://127.0.0.1:5000/) shows a status page: what is playing, the endpoints and the settings in use. The original answered 404 there.
+- New tray items: **Edit settings**, **Open logs folder**, **Copy network address** and **Show startup notification**. Clicking the title opens the status page.
+- Follows seeks in Windows 11's Media Player within about a second. The player itself only reports its position about every six seconds.
+- Reads AIMP 5, Winamp, WACUP, iTunes and Windows Media Player Legacy directly, and foobar2000 through Beefweb and VLC through its web interface when they're set up. Widgets get these players without plugins, and get the progress some plugins leave out, in the same JSON as before.
