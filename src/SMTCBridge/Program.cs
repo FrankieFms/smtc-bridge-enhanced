@@ -76,11 +76,15 @@ sealed class TrayContext : ApplicationContext
     readonly Server _server;
     readonly SessionBridge _sessions;
     readonly NotifyIcon _icon;
-    readonly ToolStripMenuItem _startup, _notify, _network;
+    readonly ToolStripMenuItem _startup, _notify, _network, _update, _checkUpdates;
     readonly SettingsWatcher _watcher;
+    readonly UpdateChecker _updates = new();
     readonly SynchronizationContext _ui;
     /// <summary>What settings.ini says. The server's own copy has the host and port it actually listens on.</summary>
     Settings _settings;
+    Version? _newVersion;
+    /// <summary>What clicking the notification on screen does, if anything.</summary>
+    Action? _onNotificationClick;
 
     string LocalUrl => _server.Settings.LocalUrl;
 
@@ -96,9 +100,12 @@ sealed class TrayContext : ApplicationContext
 
         _network = new ToolStripMenuItem("Copy network address", null, (_, _) => CopyNetworkAddress());
         _startup = new ToolStripMenuItem("Start with Windows", null, (_, _) => StartupShortcut.Set(!StartupShortcut.Enabled));
-        _notify = new ToolStripMenuItem("Show startup notification", null, (_, _) => ToggleStartupNotification());
+        _notify = new ToolStripMenuItem("Show startup notification", null, (_, _) => Toggle(Settings.StartupNotificationKey, _settings.StartupNotification));
+        _checkUpdates = new ToolStripMenuItem("Check for updates", null, (_, _) => Toggle(Settings.CheckForUpdatesKey, _settings.CheckForUpdates));
+        _update = new ToolStripMenuItem("Update available", null, (_, _) => Program.Open(UpdateChecker.DownloadPage)) { Visible = false };
 
         menu.Items.Add(new ToolStripMenuItem($"{AppInfo.Name} v{AppInfo.Version}{AppInfo.BuildSuffix}", null, (_, _) => Program.Open(LocalUrl)));
+        menu.Items.Add(_update);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("View Data (JSON)", null, (_, _) => Program.Open($"{LocalUrl}/now-playing"))
             { Font = new Font(menu.Font, FontStyle.Bold) });
@@ -116,6 +123,7 @@ sealed class TrayContext : ApplicationContext
         }));
         menu.Items.Add(_startup);
         menu.Items.Add(_notify);
+        menu.Items.Add(_checkUpdates);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("Quit", null, (_, _) => ExitThread()));
         // Read each time the menu opens: the shortcut can be removed outside the app, and settings.ini can change.
@@ -123,6 +131,8 @@ sealed class TrayContext : ApplicationContext
         {
             _startup.Checked = StartupShortcut.Enabled;
             _notify.Checked = _settings.StartupNotification;
+            _checkUpdates.Checked = _settings.CheckForUpdates;
+            _update.Visible = _newVersion is not null && _settings.CheckForUpdates;
             var network = _server.IsListening ? _server.Settings.NetworkUrl : null;
             _network.Visible = network is not null;
             if (network is not null) _network.Text = $"Copy network address ({network})";
@@ -136,6 +146,7 @@ sealed class TrayContext : ApplicationContext
             Visible = true,
         };
         _icon.DoubleClick += (_, _) => Program.Open($"{LocalUrl}/now-playing");
+        _icon.BalloonTipClicked += (_, _) => _onNotificationClick?.Invoke();
         // Hovering counts as a request, so the tooltip can show the track even with no widget open.
         _icon.MouseMove += (_, _) => _sessions.KeepAlive();
         _sessions.CurrentChanged += OnCurrentChanged;
@@ -144,13 +155,32 @@ sealed class TrayContext : ApplicationContext
         _watcher = new SettingsWatcher();
         _watcher.Changed += OnSettingsFileChanged;
 
+        _updates.Found += OnUpdateFound;
+        _updates.Enabled = settings.CheckForUpdates;
+
         if (settings.StartupNotification)
-            _icon.ShowBalloonTip(5000, $"SMTC Bridge v{AppInfo.Version}", $"Server successfully started on port {settings.Port}", ToolTipIcon.Info);
+            Notify(5000, $"SMTC Bridge v{AppInfo.Version}", $"Server successfully started on port {settings.Port}", ToolTipIcon.Info);
     }
 
     void OnCurrentChanged() => _ui.Post(_ => UpdateTooltip(), null);
 
     void OnSettingsFileChanged() => _ui.Post(_ => ReloadSettings(), null);
+
+    void OnUpdateFound(Version version) => _ui.Post(_ =>
+    {
+        if (!_settings.CheckForUpdates) return; // turned off while the check was running
+        _newVersion = version;
+        _update.Text = $"Update available: {version}";
+        if (UpdateChecker.ShouldAnnounce(version))
+            Notify(8000, $"SMTC Bridge {version} is available", $"You have {AppInfo.Version}. Click to open the download page.",
+                ToolTipIcon.Info, () => Program.Open(UpdateChecker.DownloadPage));
+    }, null);
+
+    void Notify(int milliseconds, string title, string text, ToolTipIcon icon, Action? onClick = null)
+    {
+        _onNotificationClick = onClick;
+        _icon.ShowBalloonTip(milliseconds, title, text, icon);
+    }
 
     /// <summary>The track in the tray tooltip, so you can see what widgets get without opening a browser.</summary>
     void UpdateTooltip()
@@ -195,6 +225,7 @@ sealed class TrayContext : ApplicationContext
             _settings = next;
             Log.Debug($"Settings reloaded: {next.Describe()}");
             _sessions.Configure(next);
+            _updates.Enabled = next.CheckForUpdates;
             var before = _server.Settings;
             var wasListening = _server.IsListening;
             try
@@ -203,7 +234,7 @@ sealed class TrayContext : ApplicationContext
                 if (!before.SameEndpoint(next) || !wasListening)
                 {
                     Log.Write($"Settings changed, now listening on {next.Host}:{next.Port}");
-                    _icon.ShowBalloonTip(4000, "SMTC Bridge", $"Now listening on {next.Host}:{next.Port}", ToolTipIcon.Info);
+                    Notify(4000, "SMTC Bridge", $"Now listening on {next.Host}:{next.Port}", ToolTipIcon.Info);
                 }
                 else Log.Write("Settings changed and applied");
             }
@@ -213,7 +244,7 @@ sealed class TrayContext : ApplicationContext
                 var still = _server.IsListening
                     ? $"Still listening on {_server.Settings.Host}:{_server.Settings.Port}."
                     : "The server is stopped until settings.ini is fixed and saved.";
-                _icon.ShowBalloonTip(8000, $"SMTC Bridge couldn't use {next.Host}:{next.Port}",
+                Notify(8000, $"SMTC Bridge couldn't use {next.Host}:{next.Port}",
                     $"{Program.Describe(ex, next)} {still}", ToolTipIcon.Warning);
             }
             UpdateTooltip();
@@ -221,9 +252,9 @@ sealed class TrayContext : ApplicationContext
         catch (Exception ex) { Log.Write($"Applying settings.ini failed: {ex.Message}"); }
     }
 
-    void ToggleStartupNotification()
+    void Toggle(string key, bool on)
     {
-        Settings.SetValue(Settings.StartupNotificationKey, _settings.StartupNotification ? "false" : "true");
+        Settings.SetValue(key, on ? "false" : "true");
         ReloadSettings(); // at once, so the tick is right if the menu is opened again straight away
     }
 
@@ -233,7 +264,7 @@ sealed class TrayContext : ApplicationContext
         try
         {
             Clipboard.SetText($"{network}/now-playing");
-            _icon.ShowBalloonTip(3000, "SMTC Bridge", $"Copied {network}/now-playing", ToolTipIcon.Info);
+            Notify(3000, "SMTC Bridge", $"Copied {network}/now-playing", ToolTipIcon.Info);
         }
         catch (Exception ex) { Log.Write($"Could not copy to the clipboard: {ex.Message}"); }
     }
@@ -243,7 +274,7 @@ sealed class TrayContext : ApplicationContext
         if (!File.Exists(Settings.FilePath)) Settings.Load(); // writes the default file
         try { Process.Start(new ProcessStartInfo("notepad.exe", $"\"{Settings.FilePath}\"") { UseShellExecute = true }); }
         catch (Exception ex) { Log.Write($"Could not open settings.ini: {ex.Message}"); }
-        _icon.ShowBalloonTip(4000, "SMTC Bridge", "Changes apply as soon as you save the file.", ToolTipIcon.Info);
+        Notify(4000, "SMTC Bridge", "Changes apply as soon as you save the file.", ToolTipIcon.Info);
     }
 
     static Icon LoadIcon()
@@ -255,6 +286,7 @@ sealed class TrayContext : ApplicationContext
     protected override void ExitThreadCore()
     {
         _watcher.Dispose();
+        _updates.Dispose();
         _sessions.CurrentChanged -= OnCurrentChanged;
         _icon.Visible = false;
         _icon.Dispose();

@@ -16,6 +16,7 @@
 - `ignoredapps` and `preferredapps` choose which app widgets show, when Windows picks the wrong one (a Discord call, a browser tab, a game).
 - Settings apply when `settings.ini` is saved; no restart.
 - The startup notification can be turned off.
+- Tells you when there is a new version: one notification for each version, and **Update available** in the tray menu. Both open the download page. **Check for updates** in the tray menu turns it off.
 - Hovering the tray icon shows the track widgets get, with the app and whether it is playing.
 - [http://127.0.0.1:5000/](http://127.0.0.1:5000/) shows a status page: what is playing, the endpoints and the settings in use. The original answered 404 there.
 - New tray items: **Edit settings**, **Open logs folder**, **Copy network address** and **Show startup notification**. Clicking the title opens the status page.

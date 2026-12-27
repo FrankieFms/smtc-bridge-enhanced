@@ -42,13 +42,17 @@ Right-click the tray icon and choose **Edit settings**. Changes apply as soon as
 
 See [all settings](docs/settings.md).
 
+## Updates
+
+Once a day, the app asks GitHub whether there's a new version and tells you if there is. It doesn't download or install anything. GitHub sees your IP address and the app's version, but not what you're playing. To turn it off, untick **Check for updates** in the tray menu.
+
 ## What's different from the original
 
 - Reads AIMP, Winamp, WACUP, iTunes and Windows Media Player directly, without plugins.
 - Lets you choose which apps widgets show.
 - Only the websites you allow can see what you're playing.
 - Only checks for songs while a widget is open.
-- Has a status page and more tray options.
+- Has a status page and more tray options, and tells you about new versions.
 - Doesn't need Python.
 
 See [every change](docs/changes.md).

@@ -10,6 +10,7 @@ allowedorigins = https://widgets.nutty.gg
 ignoredapps =
 preferredapps =
 startupnotification = true
+checkforupdates = true
 nativeplayers = aimp, winamp, wacup, wmplayer, itunes, mediaplayer
 beefwebport = 8880
 beefwebuser =
@@ -26,6 +27,7 @@ vlcpassword =
 - `ignoredapps`: apps never sent to widgets, separated by commas, such as `discord, chrome`. Part of the name is enough, and case doesn't matter. The `/sessions` page lists the names of the apps playing now. `firefox` works too, although Firefox's own id is a code such as `308046B0AF4A39CB` that differs between PCs. Widgets still get that code, so a filter inside a widget needs the code. The same goes for `pear` (Pear Desktop) and `ytmdesktop` (YTMDesktop), whose ids both contain `youtube-music`.
 - `preferredapps`: apps that become the current session whenever they are playing, most wanted first, such as `spotify, foobar2000`. Otherwise Windows picks the current session, as in the original.
 - `startupnotification`: `false` hides the notification shown when the app starts. The tray menu has the same switch.
+- `checkforupdates`: `false` stops the app from asking GitHub for a new version, a minute after it starts and then once a day. It never installs anything by itself. The tray menu has the same switch.
 - `nativeplayers`: players the bridge asks directly while a widget is open, for those that tell Windows little or nothing. Remove a name to stop it, or leave it empty for none.
 - `beefwebport`, `beefwebuser`, `beefwebpassword`: where foobar2000's Beefweb component answers, checked only while foobar2000 runs. The user name and password are only needed if you turned on authentication in Beefweb. `0` turns this off.
 - `vlcport`, `vlcpassword`: VLC's web interface. It's only used once a password is set; see [VLC's web interface](players.md#vlcs-web-interface).

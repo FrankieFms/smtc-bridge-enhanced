@@ -22,6 +22,7 @@ sealed class Settings
     static readonly string[] DefaultOrigins = ["https://widgets.nutty.gg"];
 
     public const string StartupNotificationKey = "startupnotification";
+    public const string CheckForUpdatesKey = "checkforupdates";
 
     /// <summary>Settings added since SMTC Bridge, with the comment written above each.</summary>
     static readonly (string Key, string Value, string Comment)[] Added =
@@ -34,6 +35,8 @@ sealed class Settings
             "; Apps shown first whenever they are playing, most wanted first, separated by commas, such as spotify, foobar2000."),
         (StartupNotificationKey, "true",
             "; Show a notification when SMTC Bridge starts: true or false."),
+        (CheckForUpdatesKey, "true",
+            "; Ask GitHub once a day whether there is a new version: true or false. Nothing is installed by itself."),
         ("nativeplayers", "aimp, winamp, wacup, wmplayer, itunes, mediaplayer",
             "; Local player integrations. Remove any you don't want, or leave empty for none."),
         ("beefwebport", "8880", "; Check foobar2000's Beefweb API on this PC. Set to 0 to disable."),
@@ -55,6 +58,7 @@ sealed class Settings
     /// <summary>Parts of app ids that become the current session while playing, most wanted first.</summary>
     public IReadOnlyList<string> PreferredApps { get; private set; } = [];
     public bool StartupNotification { get; private set; } = true;
+    public bool CheckForUpdates { get; private set; } = true;
     public PlayerOptions Players { get; private set; } = new();
 
     /// <summary>True when other PCs can connect (host 0.0.0.0 or a network address).</summary>
@@ -64,7 +68,7 @@ sealed class Settings
     public string Describe() =>
         $"host={Host} (binds {BindAddress}) port={Port} allowedorigins=[{string.Join(", ", AllowedOrigins)}] " +
         $"ignoredapps=[{string.Join(", ", IgnoredApps)}] preferredapps=[{string.Join(", ", PreferredApps)}] " +
-        $"startupnotification={StartupNotification} {Players} machine={Environment.MachineName}";
+        $"startupnotification={StartupNotification} checkforupdates={CheckForUpdates} {Players} machine={Environment.MachineName}";
 
     /// <summary>True when both listen on the same address and port.</summary>
     public bool SameEndpoint(Settings other) => BindAddress.Equals(other.BindAddress) && Port == other.Port;
@@ -168,11 +172,15 @@ sealed class Settings
             VlcPassword = values.GetValueOrDefault("vlcpassword", "")
         };
 
-        if (values.TryGetValue(StartupNotificationKey, out var notify))
+        bool Switch(string key)
         {
-            if (ParseBool(notify) is { } on) settings.StartupNotification = on;
-            else Log.Write($"settings.ini: {StartupNotificationKey} \"{notify}\" is not true or false, using true");
+            if (!values.TryGetValue(key, out var raw)) return true;
+            if (ParseBool(raw) is { } on) return on;
+            Log.Write($"settings.ini: {key} \"{raw}\" is not true or false, using true");
+            return true;
         }
+        settings.StartupNotification = Switch(StartupNotificationKey);
+        settings.CheckForUpdates = Switch(CheckForUpdatesKey);
 
         // Write settings added since SMTC Bridge into the file, so they can be found and changed.
         var missing = Added.Where(a => !values.ContainsKey(a.Key)).ToList();
