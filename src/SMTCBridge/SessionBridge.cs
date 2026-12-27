@@ -67,6 +67,8 @@ public sealed partial class SessionBridge : IDisposable
     DirectPlayers? _players;
     DirectTrack[] _samples = [];
     volatile string[] _appIds = [];
+    /// <summary>The last cover Firefox gave together with an artist; see <see cref="DropLeftoverCover"/>.</summary>
+    string? _firefoxCover;
 
     internal void Configure(Settings settings)
     {
@@ -242,6 +244,7 @@ public sealed partial class SessionBridge : IDisposable
         foreach (var e in _entries) e.Unsubscribe();
         _entries = new();
         _thumbs.Clear();
+        _firefoxCover = null;
         _current = null;
         _payload = null;
         _nowPlaying = null;
@@ -393,7 +396,20 @@ public sealed partial class SessionBridge : IDisposable
         e.Media = new MediaSnap(
             props.Title ?? "", props.Artist ?? "", props.AlbumTitle ?? "", props.AlbumArtist ?? "",
             props.TrackNumber, props.AlbumTrackCount, genres, props.Subtitle ?? "",
-            await ReadThumbAsync(thumb, e.AppId));
+            DropLeftoverCover(e.AppId, props.Artist, await ReadThumbAsync(thumb, e.AppId)));
+    }
+
+    /// <summary>
+    /// Firefox keeps publishing the previous cover when it moves to a page that gives none, so a video on a plain page
+    /// would show the last song's artwork. Such a page gives no artist either: the last cover that came with an artist is
+    /// left out when it comes back without one.
+    /// </summary>
+    string? DropLeftoverCover(string appId, string? artist, string? cover)
+    {
+        if (cover is null || AppNames.Firefox(appId) is null) return cover;
+        if (string.IsNullOrEmpty(artist)) return cover == _firefoxCover ? null : cover;
+        _firefoxCover = cover;
+        return cover;
     }
 
     /// <summary>One media property, or null when reading it fails; the media are then read again shortly.</summary>
@@ -700,7 +716,10 @@ public sealed partial class SessionBridge : IDisposable
         }
     }
 
-    /// <summary>"ignoredapps" and "preferredapps": parts of app ids, matched ignoring case.</summary>
+    /// <summary>
+    /// "ignoredapps" and "preferredapps": parts of app ids, matched ignoring case. "firefox" also matches Firefox, whose id
+    /// is only a code.
+    /// </summary>
     sealed record AppFilter(IReadOnlyList<string> Ignored, IReadOnlyList<string> Preferred)
     {
         public static readonly AppFilter None = new([], []);
@@ -709,7 +728,9 @@ public sealed partial class SessionBridge : IDisposable
         public bool IsIgnored(string appId) => Ignored.Any(i => Matches(appId, i));
         public bool IsPreferred(string appId) => Preferred.Any(p => Matches(appId, p));
         public bool SameAs(AppFilter other) => Ignored.SequenceEqual(other.Ignored) && Preferred.SequenceEqual(other.Preferred);
-        public static bool Matches(string appId, string part) => appId.Contains(part, StringComparison.OrdinalIgnoreCase);
+        public static bool Matches(string appId, string part) =>
+            appId.Contains(part, StringComparison.OrdinalIgnoreCase) ||
+            AppNames.Firefox(appId)?.Contains(part, StringComparison.OrdinalIgnoreCase) == true;
     }
 
     sealed record MediaSnap(string Title, string Artist, string AlbumTitle, string AlbumArtist, int TrackNumber,
@@ -739,21 +760,4 @@ public sealed record NowPlaying(string AppId, string Title, string Artist, strin
     };
 
     public string AppName => AppNames.Short(AppId);
-}
-
-static class AppNames
-{
-    /// <summary>
-    /// A readable name for an app id: "chrome.exe" becomes "Chrome", and a Store app's
-    /// "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify" becomes "Spotify". Only for display; widgets get the id unchanged.
-    /// </summary>
-    public static string Short(string appId)
-    {
-        var name = appId;
-        var bang = name.LastIndexOf('!');
-        if (bang >= 0 && bang < name.Length - 1) name = name[(bang + 1)..];
-        if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = name[..^4];
-        if (name.Length == 0) return appId;
-        return char.ToUpperInvariant(name[0]) + name[1..];
-    }
 }

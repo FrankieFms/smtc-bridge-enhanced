@@ -285,7 +285,8 @@ sealed class Server : IDisposable
             if (apps.Count == 0) html.Append("<li style='color: #888;'>No active audio sources found.</li>");
             foreach (var (app, ignored) in apps)
             {
-                html.Append("<li style='margin-bottom: 8px; font-size: 1.1em;'>").Append(WebUtility.HtmlEncode(app));
+                html.Append("<li style='margin-bottom: 8px; font-size: 1.1em;'>")
+                    .Append(WebUtility.HtmlEncode(AppNames.Firefox(app) is { } firefox ? $"{firefox} ({app})" : app));
                 if (ignored) html.Append(" <span style='color: #888;'>(in ignoredapps, not sent to widgets)</span>");
                 html.Append("</li>");
             }
