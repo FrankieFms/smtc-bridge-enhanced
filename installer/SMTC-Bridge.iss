@@ -67,6 +67,7 @@ Type: filesandordirs; Name: "{app}\logs"
 [Code]
 var
   DownloadPage: TDownloadWizardPage;
+  StartupTaskSet: Boolean;
 
 { The app runs on any .NET 10 Desktop Runtime (10.x); 11 or later does not count. }
 function RuntimeInstalled: Boolean;
@@ -81,6 +82,19 @@ end;
 procedure InitializeWizard;
 begin
   DownloadPage := CreateDownloadPage(SetupMessage(msgWizardPreparing), SetupMessage(msgPreparingDesc), nil);
+end;
+
+{ Setup remembers which tasks were ticked last time, but "Start with Windows" can since have been turned off in the
+  tray menu, which deletes the shortcut. Don't turn it back on when updating. Tasks named on the command line win. }
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID <> wpSelectTasks) or StartupTaskSet then
+    Exit;
+  StartupTaskSet := True;
+  if FileExists(AddBackslash(WizardDirValue) + '{#AppExe}') and
+     not FileExists(ExpandConstant('{userstartup}\SMTCBridge.lnk')) and
+     (ExpandConstant('{param:TASKS|}') = '') and (ExpandConstant('{param:MERGETASKS|}') = '') then
+    WizardSelectTasks('!startup');
 end;
 
 { After the Ready page: download the runtime installer if the runtime is missing. }

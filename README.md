@@ -113,7 +113,7 @@ If a new `host` or `port` can't be used, the app keeps listening where it was an
 - If the port is taken, a message says so. The original wrote `error.txt` and kept running without a server.
 - Starting it a second time says it is already running. The original recorded that as a crash, and allowed two different versions to run at once.
 - Crash logs go in a `logs` folder next to the exe, not in whatever folder the app was started from. `logs\smtc-bridge.log` records what the app did.
-- "Start with Windows" works when the exe's path contains an apostrophe.
+- "Start with Windows" works when the exe's path contains an apostrophe. It is only ticked when Windows starts this app; if the original SMTC Bridge is set to start instead, turning it on replaces that.
 - `os` reports `Windows 11` on Windows 11.
 - App names on the `/sessions` page are HTML-escaped.
 - Firefox is shown by name on the bridge's own pages and in the tray, not as a code. When it moves from a song to a page without artwork, the old cover it leaves behind is dropped.
