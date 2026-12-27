@@ -48,6 +48,7 @@ The bridge reads the sessions that players publish to Windows. For players that 
 | MusicBee 3.6.9202 | Needs a plugin. [HenryPDT's Media Control plugin](https://github.com/HenryPDT/mb_MediaControl/releases/tag/1.0) also supplies progress | `musicbee` |
 | [MPC-HC 2.8.6](https://github.com/clsid2/mpc-hc/releases/tag/2.8.6) | Enable **Options → Player → User Interface → Control via Windows UI (SMTC)** and restart. Progress and seeking worked | `mpc-hc` |
 | [Dopamine 3.0.12](https://github.com/digimezzo/dopamine/releases/tag/v3.0.12) | Out of the box, including progress and seeking | `dopamine` |
+| [mpv 0.42.0](https://github.com/mpv-player/mpv/releases/tag/v0.42.0) | Out of the box: title, artist, album, artwork, progress, including seeks and playback speed. A file without a cover gets a file icon as its artwork | `mpv` |
 
 All of these reported title, artist, pause and track changes. They were tested in Windows Sandbox, except Media Player, which was tested on a normal PC. See the [plugin instructions, detailed results and Windows Sandbox test guide](docs/player-testing.md). For more players, browsers and streaming services, see [nutty's compatibility list](https://nuttylmao.notion.site/38f19969b23780359d57e0173c382266?v=38f19969b23780358036000c8cb21800).
 
@@ -57,10 +58,12 @@ All of these reported title, artist, pause and track changes. They were tested i
 
 | Tested | What worked | Filter name |
 | --- | --- | --- |
-| Chrome 159, Brave 159, Opera GX 142 | Title, artist, album, artwork, progress | `chrome`, `brave`, `opera` |
+| Chrome 159, Brave 159, Opera 142, Opera GX 142 | Title, artist, album, artwork, progress | `chrome`, `brave`, `opera` |
 | Edge 159 | The same without the album, which Edge doesn't give Windows | `edge` |
 | Firefox 162 (installed, Store and unpacked versions), Zen 1.28 | The same without the album, which Firefox doesn't give Windows | `firefox`, `zen` |
 | Spotify 1.2.87 for Windows | Title, artist, album, artwork, progress | `spotify` |
+| [Pear Desktop 3.12.1](https://github.com/pear-devs/pear-desktop) (YouTube Music) | Title, artist, album, artwork, progress | `pear` |
+| [YTMDesktop 2.1.0](https://github.com/ytmdesktop/ytmdesktop) (YouTube Music) | Title, artist, album, artwork, progress | `ytmdesktop` |
 
 YouTube, YouTube Music, Twitch, SoundCloud's embedded player and SomaFM's radio player gave their title, artist and artwork. Bandcamp and Spotify's embedded player give only the page title. While an advert plays, YouTube reports the advert as the track, and widgets show it.
 
@@ -91,7 +94,7 @@ vlcpassword =
 - `allowedorigins`: the websites allowed to read what is playing, separated by commas. Requests that don't come from a web page, such as OBS opening the URL itself or a browser tab, are always answered.
   - `*` allows every website, as the original did. Any website you visit could then read what you are playing.
   - `null` allows a widget opened from a file on disk.
-- `ignoredapps`: apps never sent to widgets, separated by commas, such as `discord, chrome`. Part of the name is enough, and case doesn't matter. The `/sessions` page lists the names of the apps playing now. `firefox` works too, although Firefox's own id is a code such as `308046B0AF4A39CB` that differs between PCs. Widgets still get that code, so a filter inside a widget needs the code.
+- `ignoredapps`: apps never sent to widgets, separated by commas, such as `discord, chrome`. Part of the name is enough, and case doesn't matter. The `/sessions` page lists the names of the apps playing now. `firefox` works too, although Firefox's own id is a code such as `308046B0AF4A39CB` that differs between PCs. Widgets still get that code, so a filter inside a widget needs the code. The same goes for `pear` (Pear Desktop) and `ytmdesktop` (YTMDesktop), whose ids both contain `youtube-music`.
 - `preferredapps`: apps that become the current session whenever they are playing, most wanted first, such as `spotify, foobar2000`. Otherwise Windows picks the current session, as in the original.
 - `startupnotification`: `false` hides the notification shown when the app starts. The tray menu has the same switch.
 - `nativeplayers`: players the bridge asks directly while a widget is open, for those that tell Windows little or nothing. Remove a name to stop it, or leave it empty for none.
@@ -116,7 +119,7 @@ If a new `host` or `port` can't be used, the app keeps listening where it was an
 - "Start with Windows" works when the exe's path contains an apostrophe. It is only ticked when Windows starts this app; if the original SMTC Bridge is set to start instead, turning it on replaces that.
 - `os` reports `Windows 11` on Windows 11.
 - App names on the `/sessions` page are HTML-escaped.
-- Firefox is shown by name on the bridge's own pages and in the tray, not as a code. When it moves from a song to a page without artwork, the old cover it leaves behind is dropped.
+- Firefox, Pear Desktop and YTMDesktop are shown by name on the bridge's own pages and in the tray, not only by their ids. When Firefox moves from a song to a page without artwork, the old cover it leaves behind is dropped.
 - `ignoredapps` and `preferredapps` choose which app widgets show, when Windows picks the wrong one (a Discord call, a browser tab, a game).
 - Settings apply when `settings.ini` is saved; no restart.
 - The startup notification can be turned off.

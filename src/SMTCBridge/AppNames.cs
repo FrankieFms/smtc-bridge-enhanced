@@ -9,6 +9,16 @@ static partial class AppNames
 {
     static readonly ConcurrentDictionary<string, string> FirefoxNames = new();
 
+    /// <summary>Apps whose id doesn't show the name people know them by.</summary>
+    static readonly Dictionary<string, string> KnownNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["com.github.th-ch.youtube-music"] = "Pear Desktop",
+        ["com.squirrel.youtube_music_desktop_app.youtube-music-desktop-app"] = "YTMDesktop",
+    };
+
+    /// <summary>The app's own name when its id hides it, as with Firefox's codes, or null for any other id.</summary>
+    public static string? Known(string appId) => KnownNames.GetValueOrDefault(appId) ?? Firefox(appId);
+
     /// <summary>
     /// "chrome.exe" becomes "Chrome", "MSEdge" becomes "Edge", and Firefox's code becomes "Firefox". A Store app's
     /// "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify" becomes "Spotify". Many end in just "!App"; those get the package's
@@ -18,7 +28,7 @@ static partial class AppNames
     /// </summary>
     public static string Short(string appId)
     {
-        if (Firefox(appId) is { } firefox) return firefox;
+        if (Known(appId) is { } known) return known;
         if (appId.Equals("MSEdge", StringComparison.OrdinalIgnoreCase)) return "Edge";
         var name = appId;
         var bang = name.LastIndexOf('!');

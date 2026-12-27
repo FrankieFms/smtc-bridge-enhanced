@@ -36,6 +36,8 @@ Close each player before adding its plugin, then restart it and play a file. Ins
 
 **Windows Media Player Legacy** no longer supports skins (it says so when you open one); its small Now Playing window works. It played both files without publishing an SMTC session. The sandbox lacked the optional feature and its installation metadata. For this limited test we staged copies of the host's Windows player components in the disposable guest. The result covers that setup only. A standard installation of the optional feature still needs verification. Windows Sandbox doesn't include the modern Media Player app, and Windows refuses to sideload a copy of the Store package, so we tested version 11.2610.5.0 on a normal PC. It published a complete session (`Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic`) with both covers, pause and track changes. It only gives Windows a new position about every six seconds, so Windows' value was up to four seconds late after a seek. Its on-screen seek slider moves at once, so the bridge reads that through UI Automation. About a second after seeks to 120, 20 and 90 seconds, the bridge had the right position, also with the player minimised. Pause, a 16-second pause while minimised, resuming and a track change worked too.
 
+**[mpv 0.42.0](https://github.com/mpv-player/mpv/releases/tag/v0.42.0)**, tested on 27 December 2026, publishes the session `mpv.exe` without any setup. Title, artist, album and artwork came through. Position matched mpv's own clock after a seek while playing and while paused, at 1.5 times speed, and after moving between tracks. For a file without tags or a cover, the title is the file name and the artwork is a blank file icon, which Windows supplies.
+
 ## Direct player access experiments
 
 These began as separate sandbox probes and are now built into the bridge (`DirectPlayers.cs`, `NativePlayers.cs`, `LegacyPlayer.cs`, `ITunesPlayer.cs`, `MediaPlayerSlider.cs`, `HttpPlayer.cs`). While a widget is asking, the bridge polls them once a second on a thread of their own. It merges what they report into the player's Windows session, or adds a session when the player has none:
@@ -78,7 +80,7 @@ The earlier probes:
 
 ## Browsers and streaming sites
 
-Tested on 26 December 2026 in Windows Sandbox with internet access and nobody signed in. A script compared the page's own player with what the bridge reported. Spotify was tested on a normal PC.
+Tested on 26 December 2026 in Windows Sandbox with internet access and nobody signed in. Opera, Pear Desktop and YTMDesktop were added on 27 December. A script compared the page's own player with what the bridge reported. Spotify was tested on a normal PC.
 
 | App | Session | Album |
 | --- | --- | --- |
@@ -90,6 +92,9 @@ Tested on 26 December 2026 in Windows Sandbox with internet access and nobody si
 | Zen 1.28b | `F0DC299D809B9700` | Empty |
 | Brave 159.1.101.68 | `Brave.` and a code | Yes |
 | Opera GX 142.0.6098.68 | `OperaSoftware.OperaGXWebBrowser.` and a number | Yes |
+| Opera 142.0.6098.63 | `OperaSoftware.OperaWebBrowser.` and a number | Yes |
+| Pear Desktop 3.12.1, portable version | `com.github.th-ch.youtube-music` | Yes, except on the first song, where the page gave none |
+| YTMDesktop 2.1.0 | `com.squirrel.youtube_music_desktop_app.youtube-music-desktop-app` | Yes |
 | A site installed as an app from Chrome | `Chrome._crx_` and a code | Yes |
 | A site installed as an app from Edge | The site's address and a code, without "Edge" | Empty |
 | Spotify 1.2.87.415 | `Spotify.exe` | Yes |
@@ -105,13 +110,15 @@ Tested on 26 December 2026 in Windows Sandbox with internet access and nobody si
 | --- | --- |
 | YouTube | Title, channel, thumbnail, progress. Adverts appear as tracks |
 | YouTube live | Title, channel, thumbnail. Chrome and Edge reported no end time; Firefox reported the stream's length so far |
-| YouTube Music | Title, artist, artwork, progress. Album in Chrome only. Adverts appear as tracks |
+| YouTube Music | Title, artist, artwork, progress. Album in Chrome, Opera, Pear Desktop and YTMDesktop, not in Edge or Firefox. Adverts appear as tracks |
 | Twitch live | Stream title, channel, artwork, no end time |
 | SoundCloud embedded player | Title, artist, artwork, progress. The normal page asked for an account |
 | SomaFM radio | Current song, artist, artwork, no end time (Chrome and Edge) |
 | Bandcamp, Spotify embedded player | Page title and progress only |
 
 We couldn't start playback on Mixcloud or in the Apple Music and Deezer embedded players. Services that need an account were not tested in the browser.
+
+**Opera, Pear Desktop and YTMDesktop** were within about 0.2 seconds of the page after seeks, pauses and track changes. After a restart, YTMDesktop loaded a song opened by its address without playing it, and the bridge reported it as stopped until it was played.
 
 **Spotify for Windows** reacted to skips, seeks and pauses sent through Windows after up to about 2.5 seconds, and sometimes later just after starting. The bridge followed Spotify's own data within a second.
 

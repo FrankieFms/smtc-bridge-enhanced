@@ -915,8 +915,8 @@ public sealed partial class SessionBridge : IDisposable
     }
 
     /// <summary>
-    /// "ignoredapps" and "preferredapps": parts of app ids, matched ignoring case. "firefox" also matches Firefox, whose id
-    /// is only a code.
+    /// "ignoredapps" and "preferredapps": parts of app ids, matched ignoring case. The names in
+    /// <see cref="AppNames.Known"/> match too, such as "firefox", whose id is only a code.
     /// </summary>
     sealed record AppFilter(IReadOnlyList<string> Ignored, IReadOnlyList<string> Preferred)
     {
@@ -928,7 +928,7 @@ public sealed partial class SessionBridge : IDisposable
         public bool SameAs(AppFilter other) => Ignored.SequenceEqual(other.Ignored) && Preferred.SequenceEqual(other.Preferred);
         public static bool Matches(string appId, string part) =>
             appId.Contains(part, StringComparison.OrdinalIgnoreCase) ||
-            AppNames.Firefox(appId)?.Contains(part, StringComparison.OrdinalIgnoreCase) == true;
+            AppNames.Known(appId)?.Contains(part, StringComparison.OrdinalIgnoreCase) == true;
     }
 
     sealed record MediaSnap(string Title, string Artist, string AlbumTitle, string AlbumArtist, int TrackNumber,
