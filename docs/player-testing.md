@@ -34,7 +34,7 @@ Close each player before adding its plugin, then restart it and play a file. Ins
 - **[Dopamine 3.0.12](https://github.com/digimezzo/dopamine/releases/tag/v3.0.12)** worked after first-run setup without changing any media settings. The bridge tracked a seek from 13 to 122 seconds. Both covers arrived at 150 × 150 pixels. The album appeared in the player but the session's album field was empty.
 - **Winamp 5.9.2** needs [gen_smtcinterop 1.0](https://github.com/laszlolukacs/gen_smtcinterop). Close Winamp, extract `gen_smtcinterop.dll` into its `Plugins` folder and restart. In a clean x64 sandbox we installed the [x86 Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x86.exe) before the 32-bit player. Both 200 × 200 covers came through, but the session reported zero position and duration even after seeking.
 
-**Windows Media Player Legacy** played both files without publishing an SMTC session. The sandbox lacked the optional feature and its installation metadata. For this limited test we staged copies of the host's Windows player components in the disposable guest. The result covers that setup only. A standard installation of the optional feature still needs verification. Windows Sandbox doesn't include the modern Media Player app, and Windows refuses to sideload a copy of the Store package, so we tested version 11.2610.5.0 on a normal PC. It published a complete session (`Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic`) with both covers, pause and track changes. It only gives Windows a new position about every six seconds, so Windows' value was up to four seconds late after a seek. Its on-screen seek slider moves at once, so the bridge reads that through UI Automation. About a second after seeks to 120, 20 and 90 seconds, the bridge had the right position, also with the player minimised. Pause, a 16-second pause while minimised, resuming and a track change worked too.
+**Windows Media Player Legacy** no longer supports skins (it says so when you open one); its small Now Playing window works. It played both files without publishing an SMTC session. The sandbox lacked the optional feature and its installation metadata. For this limited test we staged copies of the host's Windows player components in the disposable guest. The result covers that setup only. A standard installation of the optional feature still needs verification. Windows Sandbox doesn't include the modern Media Player app, and Windows refuses to sideload a copy of the Store package, so we tested version 11.2610.5.0 on a normal PC. It published a complete session (`Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic`) with both covers, pause and track changes. It only gives Windows a new position about every six seconds, so Windows' value was up to four seconds late after a seek. Its on-screen seek slider moves at once, so the bridge reads that through UI Automation. About a second after seeks to 120, 20 and 90 seconds, the bridge had the right position, also with the player minimised. Pause, a 16-second pause while minimised, resuming and a track change worked too.
 
 ## Direct player access experiments
 
@@ -75,6 +75,45 @@ The earlier probes:
 | Windows Media Player Legacy 12.0.26100.10248 | A separate [Windows Media Player remoting](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/wmp/remoting-the-windows-media-player-control) test confirmed `isRemote` and read title, artist, album, playback state, position and duration from the running player. Position followed a seek, pause and track change. The API identified an embedded JPEG, but we did not verify retrieval of its image bytes. |
 
 **WACUP seek caveat.** A widget can estimate progress using `Position` and `LastUpdatedTime` during playback. Both builds kept a stale Windows position after seeking. On x86, clicking back to 20 seconds left the bridge reporting 95 seconds. On x64, after seeking to 90 seconds, both Windows and the bridge still reported the original 519 ms sample. The Winamp-compatible `IPC_GETOUTPUTTIME` query returned the new position in both builds. Pausing refreshed the Windows sample.
+
+## Browsers and streaming sites
+
+Tested on 26 December 2026 in Windows Sandbox with internet access and nobody signed in. A script compared the page's own player with what the bridge reported. Spotify was tested on a normal PC.
+
+| App | Session | Album |
+| --- | --- | --- |
+| Chrome 159.0.8154.113 | `Chrome` | Yes |
+| Edge 159.0.4402.78 | `MSEdge` | Empty |
+| Edge Dev 161.0.4465.0 | `MSEdgeDev` | Empty |
+| Firefox 162.0.2 | `308046B0AF4A39CB` in the default folder, another code in any other folder | Empty |
+| Firefox 162.0.2, Store package | `Mozilla.MozillaFirefox_jag0gd4e3s9p2!App` | Empty |
+| Zen 1.28b | `F0DC299D809B9700` | Empty |
+| Brave 159.1.101.68 | `Brave.` and a code | Yes |
+| Opera GX 142.0.6098.68 | `OperaSoftware.OperaGXWebBrowser.` and a number | Yes |
+| A site installed as an app from Chrome | `Chrome._crx_` and a code | Yes |
+| A site installed as an app from Edge | The site's address and a code, without "Edge" | Empty |
+| Spotify 1.2.87.415 | `Spotify.exe` | Yes |
+
+- **Progress** in Chrome, Edge and Firefox was within about 0.4 seconds of the page after seeks, pauses and track changes. One read came out 3.5 seconds ahead, while Firefox was still loading after a seek.
+- **Album:** [Firefox's code](https://github.com/mozilla-firefox/firefox/blob/main/widget/windows/WindowsSMTCProvider.cpp) sends Windows only the artist and title. Chrome's album support is from May 2026. Edge left the album empty with its own media features switched off too.
+- **Firefox's code** is a hash of its install folder. The installer records it under `Software\Mozilla\Firefox\TaskBarIDs`, where the bridge finds the name. Zen uses the same key.
+- **Leftover artwork:** Firefox keeps the last cover when a page gives none. The bridge drops it if the page gives no artist either. If the page does give an artist, the old cover stays.
+- **Tabs:** each browser publishes one session. The newest tab wins, and stays shown when paused, even if another tab is playing.
+- **Private windows** give "A site is playing media" (Chrome, Edge) or "Firefox is playing media".
+
+| Site | Result |
+| --- | --- |
+| YouTube | Title, channel, thumbnail, progress. Adverts appear as tracks |
+| YouTube live | Title, channel, thumbnail. Chrome and Edge reported no end time; Firefox reported the stream's length so far |
+| YouTube Music | Title, artist, artwork, progress. Album in Chrome only. Adverts appear as tracks |
+| Twitch live | Stream title, channel, artwork, no end time |
+| SoundCloud embedded player | Title, artist, artwork, progress. The normal page asked for an account |
+| SomaFM radio | Current song, artist, artwork, no end time (Chrome and Edge) |
+| Bandcamp, Spotify embedded player | Page title and progress only |
+
+We couldn't start playback on Mixcloud or in the Apple Music and Deezer embedded players. Services that need an account were not tested in the browser.
+
+**Spotify for Windows** reacted to skips, seeks and pauses sent through Windows after up to about 2.5 seconds, and sometimes later just after starting. The bridge followed Spotify's own data within a second.
 
 ## Repeat the test
 
