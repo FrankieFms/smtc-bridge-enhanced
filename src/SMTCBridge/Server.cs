@@ -22,10 +22,11 @@ sealed class Server : IDisposable
         "Cache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'\r\n";
 
     readonly SessionBridge _sessions;
-    readonly CancellationTokenSource _stop = new();
     readonly object _bindGate = new();
     volatile Settings _settings;
     TcpListener? _listener;
+    /// <summary>Ends the current listener's accept loop and the connections it accepted.</summary>
+    CancellationTokenSource _stop = new();
 
     public Server(Settings settings, SessionBridge sessions)
     {
@@ -47,7 +48,8 @@ sealed class Server : IDisposable
 
     /// <summary>
     /// Uses changed settings. Allowed origins apply to the next request. A changed host or port closes the listener and
-    /// opens a new one; if that fails, the old one is opened again and the SocketException is thrown.
+    /// opens a new one, and closes the connections made through it, so a PC that may no longer connect is cut off. If
+    /// that fails, the old one is opened again with the other settings applied, and the SocketException is thrown.
     /// </summary>
     public void Apply(Settings next)
     {
@@ -59,6 +61,7 @@ sealed class Server : IDisposable
                 _settings = next;
                 return;
             }
+            _stop.Cancel();
             _listener?.Stop();
             _listener = null;
             try
@@ -68,6 +71,7 @@ sealed class Server : IDisposable
             }
             catch (SocketException)
             {
+                _settings = next.WithEndpointOf(old);
                 try { _listener = Listen(old); }
                 catch (SocketException ex) { Log.Write($"Could not listen on {old.Host}:{old.Port} again: {ex.Message}"); }
                 throw;
@@ -79,35 +83,51 @@ sealed class Server : IDisposable
     {
         var listener = new TcpListener(settings.BindAddress, settings.Port);
         listener.Start();
-        _ = AcceptLoop(listener);
+        _stop = new CancellationTokenSource();
+        _ = AcceptLoop(listener, _stop.Token);
         return listener;
     }
 
-    async Task AcceptLoop(TcpListener listener)
+    static readonly TimeSpan AcceptRetry = TimeSpan.FromMilliseconds(500);
+
+    async Task AcceptLoop(TcpListener listener, CancellationToken stop)
     {
-        while (!_stop.IsCancellationRequested)
+        while (!stop.IsCancellationRequested)
         {
-            TcpClient client;
-            try { client = await listener.AcceptTcpClientAsync(_stop.Token); }
-            catch { break; } // stopped, or replaced by Apply
-            _ = Task.Run(() => Handle(client));
+            try
+            {
+                var client = await listener.AcceptTcpClientAsync(stop);
+                _ = Task.Run(() => Handle(client, stop));
+            }
+            catch (Exception) when (stop.IsCancellationRequested) { return; } // stopped, or replaced by Apply
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted)
+            {
+                // The client gave up before its turn. Go on at once, or a few of these would keep the others waiting.
+                Log.Debug($"A connection was closed before it was accepted: {ex.SocketErrorCode}");
+            }
+            catch (Exception ex)
+            {
+                Log.Write($"Accepting a connection failed: {ex.Message}");
+                await Task.Delay(AcceptRetry);
+            }
         }
     }
 
-    async Task Handle(TcpClient client)
+    async Task Handle(TcpClient client, CancellationToken stop)
     {
         using var _ = client;
-        client.NoDelay = true;
-        var stream = client.GetStream();
-        var reader = new HeadReader(stream);
-        var remote = client.Client.RemoteEndPoint?.ToString() ?? "?";
+        var remote = "?";
         var served = 0;
         try
         {
-            while (!_stop.IsCancellationRequested)
+            client.NoDelay = true;
+            var stream = client.GetStream();
+            var reader = new HeadReader(stream);
+            remote = client.Client.RemoteEndPoint?.ToString() ?? "?";
+            while (!stop.IsCancellationRequested)
             {
                 string? head;
-                using (var idle = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token))
+                using (var idle = CancellationTokenSource.CreateLinkedTokenSource(stop))
                 {
                     idle.CancelAfter(IdleTimeout);
                     head = await reader.ReadAsync(idle.Token);
@@ -137,7 +157,10 @@ sealed class Server : IDisposable
                 if (!keepOpen) return;
             }
         }
-        catch (OperationCanceledException) { Log.Debug($"{remote}: idle connection closed after {served} request(s)"); }
+        catch (OperationCanceledException)
+        {
+            Log.Debug($"{remote}: {(stop.IsCancellationRequested ? "connection closed, the server moved or stopped," : "idle connection closed")} after {served} request(s)");
+        }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
             Log.Debug($"{remote}: connection ended after {served} request(s): {ex.GetType().Name}: {ex.Message}");
@@ -440,9 +463,9 @@ sealed class Server : IDisposable
 
     public void Dispose()
     {
-        _stop.Cancel();
         lock (_bindGate)
         {
+            _stop.Cancel();
             try { _listener?.Stop(); } catch { }
             _listener = null;
         }

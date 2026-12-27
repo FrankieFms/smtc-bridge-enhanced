@@ -69,8 +69,26 @@ sealed class Settings
     /// <summary>True when both listen on the same address and port.</summary>
     public bool SameEndpoint(Settings other) => BindAddress.Equals(other.BindAddress) && Port == other.Port;
 
+    /// <summary>These settings, but listening where <paramref name="other"/> does.</summary>
+    public Settings WithEndpointOf(Settings other)
+    {
+        var copy = (Settings)MemberwiseClone();
+        (copy.Host, copy.BindAddress, copy.Port) = (other.Host, other.BindAddress, other.Port);
+        return copy;
+    }
+
     /// <summary>The address to open in a browser on this PC.</summary>
-    public string LocalUrl => $"http://{(BindAddress.Equals(IPAddress.Any) || BindAddress.Equals(IPAddress.IPv6Any) || IPAddress.IsLoopback(BindAddress) ? "127.0.0.1" : FormatHost(BindAddress))}:{Port}";
+    public string LocalUrl
+    {
+        get
+        {
+            // "::" answers IPv6 only, so 127.0.0.1 would be refused.
+            var address = BindAddress.Equals(IPAddress.Any) ? IPAddress.Loopback
+                : BindAddress.Equals(IPAddress.IPv6Any) ? IPAddress.IPv6Loopback
+                : BindAddress;
+            return $"http://{FormatHost(address)}:{Port}";
+        }
+    }
 
     /// <summary>The address other PCs on the network use, or null when only this PC can connect.</summary>
     public string? NetworkUrl
@@ -78,7 +96,8 @@ sealed class Settings
         get
         {
             if (!ListensOnNetwork) return null;
-            var address = BindAddress.Equals(IPAddress.Any) || BindAddress.Equals(IPAddress.IPv6Any) ? LocalNetworkAddress() : BindAddress;
+            var address = BindAddress.Equals(IPAddress.Any) || BindAddress.Equals(IPAddress.IPv6Any)
+                ? LocalNetworkAddress(BindAddress.AddressFamily) : BindAddress;
             return address is null ? null : $"http://{FormatHost(address)}:{Port}";
         }
     }
@@ -244,12 +263,12 @@ sealed class Settings
     static string FormatHost(IPAddress ip) => ip.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{ip}]" : ip.ToString();
 
     /// <summary>This PC's address on its main network. Connecting a UDP socket sends nothing; it only picks the route.</summary>
-    static IPAddress? LocalNetworkAddress()
+    static IPAddress? LocalNetworkAddress(AddressFamily family)
     {
         try
         {
-            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-            socket.Connect("8.8.8.8", 80);
+            using var socket = new Socket(family, SocketType.Dgram, ProtocolType.Udp);
+            socket.Connect(IPAddress.Parse(family == AddressFamily.InterNetworkV6 ? "2001:4860:4860::8888" : "8.8.8.8"), 80);
             return (socket.LocalEndPoint as IPEndPoint)?.Address;
         }
         catch { return null; }
