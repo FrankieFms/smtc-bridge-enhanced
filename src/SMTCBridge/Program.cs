@@ -48,6 +48,7 @@ static class Program
         }
 
         Log.Write($"{AppInfo.Name} {AppInfo.Version}{AppInfo.BuildSuffix} started on {settings.Host}:{settings.Port}");
+        _ = sessions.PrepareAsync();
         Application.Run(new TrayContext(settings, server, sessions));
     }
 

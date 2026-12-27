@@ -39,12 +39,24 @@ public sealed partial class SessionBridge : IDisposable
     static readonly TimeSpan CoverRecheck = TimeSpan.FromSeconds(2);
     /// <summary>A media read that failed, or a cover that couldn't be fetched, is tried again after this.</summary>
     static readonly TimeSpan MediaRetry = TimeSpan.FromSeconds(2);
-    /// <summary>The longest one read of a player's media may take. A player that hangs would otherwise hold up all others.</summary>
-    static readonly TimeSpan ReadLimit = TimeSpan.FromSeconds(5);
-    /// <summary>While such a read still hasn't ended, the player is only tried again after this.</summary>
-    static readonly TimeSpan HungRetry = TimeSpan.FromMinutes(1);
+    /// <summary>
+    /// The longest a refresh waits for one player's media. A slower read goes on by itself and is used when it ends, so a
+    /// player that hangs doesn't hold up the others.
+    /// </summary>
+    static readonly TimeSpan ReadLimit = TimeSpan.FromSeconds(1);
+    /// <summary>
+    /// The longest a request waits for a connection to Windows' media sessions, and for a newer one when there is one
+    /// already. It normally takes well under 0.1 seconds.
+    /// </summary>
+    static readonly TimeSpan ConnectLimit = TimeSpan.FromSeconds(2), RenewLimit = TimeSpan.FromSeconds(0.5);
     static readonly TimeSpan ReconnectEvery = TimeSpan.FromSeconds(10);
-    const int RpcServerUnavailable = unchecked((int)0x800706BA), RpcCallFailed = unchecked((int)0x800706BE);
+    /// <summary>
+    /// A working connection is only replaced as a precaution when it is older than this. Each new one leaves a few
+    /// kilobytes behind in Windows' code, so this must not happen all the time.
+    /// </summary>
+    static readonly TimeSpan RenewAfter = TimeSpan.FromMinutes(5);
+    const int RpcServerUnavailable = unchecked((int)0x800706BA), RpcCallFailed = unchecked((int)0x800706BE),
+        CallCanceled = unchecked((int)0x80010002);
     const int ThumbCacheSize = 8;
     /// <summary>The longest the first request waits for the direct player readers; their HTTP calls time out at 0.8 s.</summary>
     static readonly TimeSpan FirstPollWait = TimeSpan.FromSeconds(1.5);
@@ -55,7 +67,14 @@ public sealed partial class SessionBridge : IDisposable
     readonly SemaphoreSlim _gate = new(1, 1);
     /// <summary>Recently encoded covers, newest first: hash of the player's bytes → data URL.</summary>
     readonly LinkedList<(string Hash, string Url)> _thumbs = new();
+    /// <summary>
+    /// Kept while idle too: Windows refuses a new one for as long as any app with a media session is frozen, while one
+    /// from before still works.
+    /// </summary>
     SessionManager? _manager;
+    /// <summary>The request for a manager that is still running, if any.</summary>
+    Task<SessionManager>? _connecting;
+    bool _subscribed;
     List<Entry> _entries = new();
     System.Threading.Timer? _tick;
     volatile bool _active, _rebuildPending;
@@ -64,10 +83,10 @@ public sealed partial class SessionBridge : IDisposable
     /// <summary>Windows' own pick of the current session.</summary>
     string? _current;
     bool _currentFailed;
-    /// <summary>Set when the Windows service behind the sessions has gone; the next refresh connects to the new one.</summary>
+    /// <summary>The next refresh gets a new manager, for when the Windows service behind the old one has gone.</summary>
     bool _reconnect;
-    DateTime _nextReconnect;
-    string? _lastListError;
+    DateTime _nextReconnect, _connectedAt;
+    bool _listFailed;
     volatile byte[]? _payload;
     int _ticks;
     volatile AppFilter _filter = AppFilter.None;
@@ -170,7 +189,7 @@ public sealed partial class SessionBridge : IDisposable
         try
         {
             if (_active) return;
-            await ConnectAsync();
+            _reconnect |= IsConnectionOld; // the service may have restarted while idle
             _rebuildPending = true;
             _lastFullRead = DateTime.UtcNow;
             _payload = null;
@@ -197,22 +216,63 @@ public sealed partial class SessionBridge : IDisposable
         }
     }
 
-    /// <summary>Gets Windows' media session manager and listens to it. Call with the gate held.</summary>
-    async Task<SessionManager> ConnectAsync()
+    /// <summary>
+    /// Connects to Windows' media sessions before a widget asks. It is best done early, see <see cref="_manager"/>.
+    /// </summary>
+    public async Task PrepareAsync()
     {
-        var manager = await SessionManager.RequestAsync().AsTask().WaitAsync(ReadLimit);
         await ToPool();
-        if (manager is null) throw new InvalidOperationException("media session manager unavailable");
+        await _gate.WaitAsync();
+        try
+        {
+            if (_manager is not null) return;
+            await ConnectAsync();
+            Collect();
+        }
+        catch (Exception ex) { Log.Write($"Connecting to Windows' media sessions failed: {ex.Message}"); }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Gets a new session manager. When that fails, the old one stays in use. Call with the gate held.</summary>
+    async Task ConnectAsync()
+    {
+        if (_connecting is { IsFaulted: true, Exception: not null }) _connecting = null; // an earlier try, failed since
+        var request = _connecting ??= Task.Run(async () => await SessionManager.RequestAsync());
+        try { await request.WaitAsync(_manager is null ? ConnectLimit : RenewLimit); }
+        catch (TimeoutException) when (!request.IsCompleted)
+        {
+            // It goes on, and the next try waits for the same one.
+            throw new TimeoutException("Windows' media sessions don't answer. An app that plays media may have frozen.");
+        }
+        catch
+        {
+            _connecting = null;
+            throw;
+        }
+        finally { await ToPool(); }
+        _connecting = null;
+        var manager = await request ?? throw new InvalidOperationException("media session manager unavailable");
+        Unsubscribe();
+        _manager = manager;
+        _connectedAt = DateTime.UtcNow;
+    }
+
+    bool IsConnectionOld => DateTime.UtcNow - _connectedAt > RenewAfter;
+
+    /// <summary>Call with the gate held.</summary>
+    void Subscribe()
+    {
+        if (_subscribed || _manager is not { } manager) return;
         manager.SessionsChanged += OnSessionsChanged;
         manager.CurrentSessionChanged += OnCurrentChanged;
-        return _manager = manager;
+        _subscribed = true;
     }
 
     /// <summary>Call with the gate held.</summary>
-    void Disconnect()
+    void Unsubscribe()
     {
-        if (_manager is not { } manager) return;
-        _manager = null;
+        if (!_subscribed || _manager is not { } manager) return;
+        _subscribed = false;
         try
         {
             manager.SessionsChanged -= OnSessionsChanged;
@@ -221,29 +281,25 @@ public sealed partial class SessionBridge : IDisposable
         catch { /* the Windows service behind it may be gone */ }
     }
 
-    /// <summary>
-    /// The current sessions. After the Windows service behind them restarted, the old manager keeps listing the sessions
-    /// it had, and reading those fails, so a new manager is requested. Call with the gate held.
-    /// </summary>
+    /// <summary>The current sessions, from a new manager when there is none or <see cref="_reconnect"/> asks for it. Call with the gate held.</summary>
     async Task<IReadOnlyList<Session>> ListSessionsAsync()
     {
-        if (_reconnect)
+        if (_manager is null || _reconnect)
         {
-            Log.Write("Windows' media session service has restarted, connecting again");
+            try { await ConnectAsync(); }
+            catch (Exception ex) when (_manager is not null) { Log.Write($"Keeping the earlier connection: {ex.Message}"); }
             _reconnect = false;
-            _nextReconnect = DateTime.UtcNow + ReconnectEvery;
-            Disconnect();
         }
-        if (_manager is { } manager)
+        try
         {
-            try { return manager.GetSessions(); }
-            catch (Exception ex)
-            {
-                Log.Write($"Windows' media session manager failed, connecting again: {ex.Message}");
-                Disconnect();
-            }
+            Subscribe();
+            return _manager!.GetSessions();
         }
-        return (await ConnectAsync()).GetSessions();
+        catch
+        {
+            _reconnect = true;
+            throw;
+        }
     }
 
     void Tick()
@@ -288,7 +344,7 @@ public sealed partial class SessionBridge : IDisposable
         _runningOptions = null;
         _samples = [];
         _appIds = [];
-        Disconnect();
+        Unsubscribe();
         foreach (var e in _entries) e.Unsubscribe();
         _entries = new();
         _thumbs.Clear();
@@ -351,6 +407,14 @@ public sealed partial class SessionBridge : IDisposable
                 changed = true;
             }
 
+            var now = DateTime.UtcNow;
+            var full = now - _lastFullRead > FullReadEvery;
+            if (full) _lastFullRead = now;
+
+            // After the Windows service behind them restarted, an old manager still lists the sessions it had. Reading those
+            // fails, which is noticed below. With no sessions nothing would fail, so then a new one is requested now and then.
+            if (full && _entries.Count == 0 && IsConnectionOld) _reconnect = _rebuildPending = true;
+
             if (_rebuildPending)
             {
                 // Sessions come and go rarely, so every entry is made again; the cover cache spares re-encoding art.
@@ -364,10 +428,6 @@ public sealed partial class SessionBridge : IDisposable
                 _rebuildPending = false;
                 changed = true;
             }
-
-            var now = DateTime.UtcNow;
-            var full = now - _lastFullRead > FullReadEvery;
-            if (full) _lastFullRead = now;
 
             foreach (var e in _entries)
             {
@@ -388,25 +448,30 @@ public sealed partial class SessionBridge : IDisposable
                         e.Timeline = timeline;
                         changed = true;
                     }
-                    if (!e.IsHung(now) &&
-                        (full || (e.MediaDirty && Environment.TickCount64 - e.MediaDirtyAt >= MediaSettleMs)))
+                    // While a cover is still being fetched, a new track must not wait for it.
+                    if (!e.PropertiesRead.IsRunning &&
+                        ((full && !e.CoverRead.IsRunning) || (e.MediaDirty && Environment.TickCount64 - e.MediaDirtyAt >= MediaSettleMs)))
                     {
                         e.MediaDirty = false;
                         await ReadMediaAsync(e);
                         changed = true;
+                        e.LastError = null;
                     }
-                    e.LastError = null;
                 }
                 catch (Exception ex)
                 {
                     // A session that closed mid-read (SessionsChanged rebuilds the list), or a player that failed this
                     // once: foobar2000 can fail the first read with RPC_E_WRONG_THREAD. Try its media again shortly
                     // instead of waiting for the next track.
-                    if (e.LastError != ex.Message) Log.Write($"Reading {e.AppId} failed: {ex.Message}");
+                    if (e.LastError is null) Log.Write($"Reading {e.AppId} failed: {ex.Message}"); // once, until it works again
                     e.LastError = ex.Message;
-                    e.RecheckAt ??= DateTime.UtcNow + MediaRetry;
+                    e.RecheckAt ??= DateTime.UtcNow + RetryAfter(ex);
                     if (ex.HResult is RpcServerUnavailable or RpcCallFailed && DateTime.UtcNow >= _nextReconnect)
+                    {
+                        Log.Write("Windows' media session service has gone, connecting again");
+                        _nextReconnect = DateTime.UtcNow + ReconnectEvery;
                         _reconnect = _rebuildPending = true;
+                    }
                 }
             }
 
@@ -425,12 +490,12 @@ public sealed partial class SessionBridge : IDisposable
             if (current != _current) { _current = current; changed = true; }
 
             if (changed || _payload is null) _payload = Build();
-            _lastListError = null;
+            _listFailed = false;
         }
         catch (Exception ex)
         {
-            if (_lastListError != ex.Message) Log.Write($"Listing media sessions failed: {ex.Message}"); // once, not every second
-            _lastListError = ex.Message;
+            if (!_listFailed) Log.Write($"Listing media sessions failed: {ex.Message}"); // once, not every second
+            _listFailed = true;
             _payload = ErrorPayload(ex.Message);
         }
         finally { _gate.Release(); }
@@ -438,7 +503,7 @@ public sealed partial class SessionBridge : IDisposable
 
     async Task ReadMediaAsync(Entry e)
     {
-        var props = await LimitAsync(e, () => e.Session.TryGetMediaPropertiesAsync().AsTask());
+        var props = await e.PropertiesRead.GetAsync("", () => e.Session.TryGetMediaPropertiesAsync().AsTask(), () => ReadAgain(e));
         await ToPool();
         if (props is null)
         {
@@ -457,7 +522,7 @@ public sealed partial class SessionBridge : IDisposable
         // and fetching it may fail where the title doesn't. Without this, one failure left the whole track "Unknown".
         var genres = TryRead(() => props.Genres?.ToArray(), e, "genres") ?? [];
         string? cover;
-        try { cover = DropLeftoverCover(e.AppId, props.Artist, await ReadThumbAsync(e, props.Thumbnail)); }
+        try { cover = DropLeftoverCover(e.AppId, props.Artist, await ReadThumbAsync(e, key, props.Thumbnail)); }
         catch (Exception ex)
         {
             await ToPool();
@@ -499,23 +564,56 @@ public sealed partial class SessionBridge : IDisposable
         var message = $"Could not read the {what} of {e.AppId}: {ex.Message}";
         if (e.LastPropertyError != message) Log.Write(message); // once, not on every retry
         e.LastPropertyError = message;
-        e.RecheckAt ??= DateTime.UtcNow + MediaRetry;
+        e.RecheckAt ??= DateTime.UtcNow + RetryAfter(ex);
+    }
+
+    /// <summary>Windows gives up on a frozen player after 10 seconds; each new try makes the others wait a little.</summary>
+    static TimeSpan RetryAfter(Exception ex) => ex.HResult == CallCanceled ? FullReadEvery : MediaRetry;
+
+    /// <summary>A slow read has ended: uses its result now.</summary>
+    void ReadAgain(Entry e)
+    {
+        e.MarkMediaDirty(settled: true);
+        _ = RefreshSafeAsync(0, skipIfBusy: false);
     }
 
     /// <summary>
-    /// Runs a read that waits for the player, for at most <see cref="ReadLimit"/>; then it throws TimeoutException and the
-    /// player is left alone for a while, as the other players wait during each try. The read gets its own thread, because
-    /// the call itself can block too.
+    /// A read that waits for the player. <see cref="GetAsync"/> waits for at most <see cref="ReadLimit"/> and then throws
+    /// TimeoutException, but the read goes on, and the next call for the same key gets its result.
     /// </summary>
-    static async Task<T> LimitAsync<T>(Entry e, Func<Task<T>> read)
+    sealed class PlayerRead<T>
     {
-        var task = Task.Run(read);
-        try { return await task.WaitAsync(ReadLimit); }
-        catch (TimeoutException) when (!task.IsCompleted)
+        Task<T>? _task;
+        string? _key;
+        bool _late;
+
+        /// <summary>True while a read that took too long still runs.</summary>
+        public bool IsRunning => _task is { IsCompleted: false };
+
+        public async Task<T> GetAsync(string key, Func<Task<T>> read, Action endedLate)
         {
-            e.HungRead = task;
-            e.HungSince = DateTime.UtcNow;
-            throw;
+            if (_task is null || _key != key)
+            {
+                _task = Task.Run(read); // its own thread, because the call itself can block too
+                _key = key;
+                _late = false;
+            }
+            var task = _task;
+            try { await task.WaitAsync(_late ? TimeSpan.Zero : ReadLimit); }
+            catch (TimeoutException) when (!task.IsCompleted)
+            {
+                if (_late) throw;
+                _late = true;
+                _ = task.ContinueWith(_ => endedLate(), TaskScheduler.Default);
+                throw;
+            }
+            catch
+            {
+                _task = null;
+                throw;
+            }
+            _task = null;
+            return await task;
         }
     }
 
@@ -523,10 +621,10 @@ public sealed partial class SessionBridge : IDisposable
     /// The cover as a data URL. Large artwork is scaled down first (SMTC Bridge sends it at full size on every request),
     /// and recently seen covers are not encoded again. Null when there is none; throws when it can't be read.
     /// </summary>
-    async Task<string?> ReadThumbAsync(Entry e, IRandomAccessStreamReference? thumb)
+    async Task<string?> ReadThumbAsync(Entry e, string track, IRandomAccessStreamReference? thumb)
     {
         if (thumb is null) return null;
-        var (bytes, type) = await LimitAsync(e, () => LoadThumbAsync(thumb));
+        var (bytes, type) = await e.CoverRead.GetAsync(track, () => LoadThumbAsync(thumb), () => ReadAgain(e));
         await ToPool();
         if (bytes is null) return null;
 
@@ -766,9 +864,8 @@ public sealed partial class SessionBridge : IDisposable
         public TimelineSnap Timeline = TimelineSnap.Missing;
         public string TrackKey = "";
         public DateTime? RecheckAt;
-        /// <summary>The last read that took too long; it may end later.</summary>
-        public Task? HungRead;
-        public DateTime HungSince;
+        public readonly PlayerRead<GlobalSystemMediaTransportControlsSessionMediaProperties?> PropertiesRead = new();
+        public readonly PlayerRead<(byte[]? Bytes, string? Type)> CoverRead = new();
         public string? LastError;
         public string? LastPropertyError;
         public volatile bool MediaDirty = true;
@@ -789,9 +886,6 @@ public sealed partial class SessionBridge : IDisposable
             Session.PlaybackInfoChanged += _onPlayback;
             Session.TimelinePropertiesChanged += _onTimeline;
         }
-
-        public bool IsHung(DateTime now) =>
-            HungRead is { } read && now - HungSince < (read.IsCompleted ? FullReadEvery : HungRetry);
 
         public void MarkMediaDirty(bool settled)
         {
